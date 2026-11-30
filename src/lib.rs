@@ -773,6 +773,13 @@ impl Packet {
         self.src.flags = self.src.flags.with(AddrFlags::HIGH, command.is_response());
     }
 
+    /// Set both address C bits for a v2.x command or response.
+    #[must_use]
+    pub fn with_command_response(mut self, command: CommandResponse) -> Self {
+        self.set_command_response(command);
+        self
+    }
+
     fn sequence_modulus(src: &Addr, ext: Option<bool>) -> Modulus {
         if ext.unwrap_or_else(|| src.flags.contains(AddrFlags::EXTENDED)) {
             Modulus::Extended
