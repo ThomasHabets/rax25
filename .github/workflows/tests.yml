@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
     - name: apt install deps
       env:
         DEBIAN_FRONTEND: noninteractive
@@ -46,7 +46,7 @@ jobs:
       run: bash tests/run_direwolf_interop.sh direwolf_lossy_file_transfer
     - name: Upload audio interop failure artifacts
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v4.6.2
       with:
         name: direwolf-interop-failure
         path: |
@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
     - name: apt install deps
       run:  sudo apt-get install -y libudev-dev tshark
     - name: Read MSRV from Cargo.toml
