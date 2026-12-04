@@ -84,6 +84,14 @@ Bug assessments here are implementation notes, not official errata.
 
 ## Deliberate Choices
 
+### KISS Port Selection
+
+Each native async connection, shared packet engine, or serial KISS interface
+uses one KISS port (0 through 15, default 0). Incoming frames on other ports
+are ignored. The KISS command byte is escaped along with the payload, including
+the data command on port 12. The MeshCore ChannelBusy extension below applies
+to port zero.
+
 ### Physical Channel Busy over KISS
 
 C3.2 suspends data-link timers while the physical channel is busy and resumes

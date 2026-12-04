@@ -170,6 +170,7 @@ impl Link {
 
 /// An engine and bounded command/event channels. Drive `run` continuously.
 pub struct PacketEngine {
+    kiss_port: u8,
     channel_busy: bool,
     srej: bool,
     outgoing: crate::r#async::KissWrites,
@@ -191,6 +192,13 @@ impl PacketEngine {
         }
     }
 
+    /// Select KISS channel 0 through 15 on the modem. Defaults to zero.
+    pub fn set_kiss_port(&mut self, port: u8) -> Result<()> {
+        crate::validate_kiss_port(port)?;
+        self.kiss_port = port;
+        Ok(())
+    }
+
     /// Permit negotiated SREJ for subsequent links without initiating XID.
     pub fn set_srej(&mut self, enabled: bool) {
         self.srej = enabled;
@@ -201,6 +209,7 @@ impl PacketEngine {
         let (events, rx) = mpsc::channel(256);
         (
             Self {
+                kiss_port: 0,
                 srej: true,
                 outgoing: crate::r#async::KissWrites::default(),
                 channel_busy: false,
@@ -302,7 +311,7 @@ impl PacketEngine {
                 state::ReturnEvent::Packet(mut p) => {
                     p.digipeater.clone_from(&link.via);
                     let bytes = p.serialize_with_linux_extended_hint(linux);
-                    self.outgoing.write(port, &bytes).await?;
+                    self.outgoing.write(port, self.kiss_port, &bytes).await?;
                     if let Some(capture) = &mut self.capture {
                         capture.write(&bytes)?;
                     }
@@ -464,7 +473,7 @@ impl PacketEngine {
                     ui.pid = pid;
                 }
                 let bytes = p.serialize_with_linux_extended_hint(self.linux_extended_hint());
-                self.outgoing.write(port, &bytes).await?;
+                self.outgoing.write(port, self.kiss_port, &bytes).await?;
                 if let Some(capture) = &mut self.capture {
                     capture.write(&bytes)?;
                 }
@@ -578,27 +587,27 @@ impl PacketEngine {
                     if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
                     input.extend(&buf[..n]);
                     while let Some((start, end)) = crate::find_frame(&input) {
-                        if end <= start + 2 { input.drain(..end.max(1)); continue; }
-                        let bytes: Vec<_> = input.iter().skip(start + 2).take(end - start - 2).copied().collect();
-                        let command = input.get(start + 1).copied();
+                        if end <= start + 1 { input.drain(..end.max(1)); continue; }
+                        let bytes: Vec<_> = input.range(start + 1..end).copied().collect();
                         input.drain(..end);
-                        if let Some(command) = command
-                            && let Ok(payload) = crate::unescape(&bytes)
-                            && let Some(busy) = crate::kiss_channel_busy(command, &payload)
-                        {
+                        let bytes = match crate::unescape(&bytes) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                log::warn!("KISS framing: {error}");
+                                continue;
+                            }
+                        };
+                        let Some((&command, payload)) = bytes.split_first() else { continue; };
+                        if command >> 4 != self.kiss_port { continue; }
+                        if let Some(busy) = crate::kiss_channel_busy(command, payload) {
                             self.set_channel_busy(busy);
-                        } else if command == Some(0) {
-                            match crate::unescape(&bytes) {
-                                Ok(bytes) => {
-                                    if let Some(capture) = &mut self.capture {
-                                        capture.write(&bytes)?;
-                                    }
-                                    if let Err(error) = self.frame(&bytes, &mut port).await {
-                                    if matches!(error, crate::Error::Io(_) | crate::Error::QueueFull) { return Err(error); }
-                                    log::warn!("KISS frame: {error}");
-                                    }
-                                },
-                                Err(error) => log::warn!("KISS framing: {error}"),
+                        } else if command == self.kiss_port << 4 && !payload.is_empty() {
+                            if let Some(capture) = &mut self.capture {
+                                capture.write(payload)?;
+                            }
+                            if let Err(error) = self.frame(payload, &mut port).await {
+                                if matches!(error, crate::Error::Io(_) | crate::Error::QueueFull) { return Err(error); }
+                                log::warn!("KISS frame: {error}");
                             }
                         }
                     }

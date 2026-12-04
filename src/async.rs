@@ -160,6 +160,7 @@ impl tokio::io::AsyncWrite for PortType {
 ///
 /// A builder for setting up a connection.
 pub struct ConnectionBuilder {
+    kiss_port: u8,
     me: Callsign,
     srej: bool,
     extended: Option<bool>,
@@ -178,6 +179,7 @@ impl ConnectionBuilder {
     pub fn new(me: Callsign, port: PortType) -> Result<Self> {
         Ok(Self {
             me,
+            kiss_port: 0,
             srej: true,
             extended: None,
             capture: None,
@@ -189,6 +191,13 @@ impl ConnectionBuilder {
             xid: None,
             xid_after_connect: false,
         })
+    }
+
+    /// Select KISS channel 0 through 15 on the modem. Defaults to zero.
+    pub fn kiss_port(mut self, port: u8) -> Result<Self> {
+        crate::validate_kiss_port(port)?;
+        self.kiss_port = port;
+        Ok(self)
     }
 
     /// Set or prevent extended mode.
@@ -334,6 +343,7 @@ impl ConnectionBuilder {
         let mut cli = Driver::internal_new(
             self.create_data(),
             self.port,
+            self.kiss_port,
             self.extended.unwrap_or(false),
         );
         if let Some(capture) = self.capture {
@@ -368,7 +378,7 @@ impl ConnectionBuilder {
 
         // Default to assuming not extended. It doesn't affect parsing of
         // SABM(E), and we set it later it it does end up being extended.
-        let mut cli = Driver::internal_new(data, self.port, false);
+        let mut cli = Driver::internal_new(data, self.port, self.kiss_port, false);
         // Extended attribute ignored. Should it be?
         if let Some(capture) = self.capture {
             cli.capture(capture)?;
@@ -388,6 +398,7 @@ impl ConnectionBuilder {
 /// Every connection will have one, since extended and standard mode packets
 /// parse differently.
 struct KissPort {
+    channel: u8,
     outgoing: KissWrites,
     /// Incoming raw bytes.
     incoming_kiss: VecDeque<u8>,
@@ -440,13 +451,19 @@ impl KissPort {
     }
 
     fn extract_packets(&mut self, pcap: Option<&mut PcapWriter>) {
-        self.incoming_frames
-            .extend(kisser_read(&mut self.incoming_kiss, Some(self.ext), pcap));
+        self.incoming_frames.extend(kisser_read(
+            &mut self.incoming_kiss,
+            self.channel,
+            Some(self.ext),
+            pcap,
+        ));
     }
     // Queued bytes and progress survive cancellation while this port survives.
     async fn write(&mut self, packet: &Packet, linux_extended_hint: bool) -> Result<()> {
         let bytes = packet.serialize_with_linux_extended_hint(linux_extended_hint);
-        self.outgoing.write(&mut self.port, &bytes).await
+        self.outgoing
+            .write(&mut self.port, self.channel, &bytes)
+            .await
     }
 }
 
@@ -461,10 +478,11 @@ impl KissWrites {
     pub(crate) async fn write(
         &mut self,
         port: &mut (impl AsyncWrite + Unpin),
+        kiss_port: u8,
         bytes: &[u8],
     ) -> Result<()> {
-        // TODO: set the port.
-        self.frames.push_back(crate::kiss_encapsulate(0, bytes));
+        self.frames
+            .push_back(crate::kiss_encapsulate(kiss_port, bytes));
         self.flush(port).await
     }
 
@@ -661,6 +679,7 @@ enum ModemEvent {
 
 fn kisser_read(
     ibuf: &mut VecDeque<u8>,
+    kiss_port: u8,
     ext: Option<bool>,
     mut pcap: Option<&mut PcapWriter>,
 ) -> Vec<ModemEvent> {
@@ -670,8 +689,7 @@ fn kisser_read(
             ibuf.drain(..b.max(1));
             continue;
         }
-        let command = ibuf[a + 1];
-        let pb: Vec<_> = ibuf.iter().skip(a + 2).take(b - a - 2).copied().collect();
+        let pb: Vec<_> = ibuf.range(a + 1..b).copied().collect();
         ibuf.drain(..b);
         let pb = match crate::unescape(&pb) {
             Ok(bytes) => bytes,
@@ -680,14 +698,20 @@ fn kisser_read(
                 continue;
             }
         };
-        if let Some(busy) = crate::kiss_channel_busy(command, &pb) {
+        let Some((&command, pb)) = pb.split_first() else {
+            continue;
+        };
+        if command >> 4 != kiss_port {
+            continue;
+        }
+        if let Some(busy) = crate::kiss_channel_busy(command, pb) {
             ret.push(ModemEvent::ChannelBusy(busy));
             continue;
         }
-        if command != 0 {
+        if command & 0x0f != 0 {
             continue;
         }
-        match Packet::parse(&pb, ext) {
+        match Packet::parse(pb, ext) {
             Ok(packet) => {
                 trace!("rax25: parsed {packet:?}");
                 //let mut ext = ext.unwrap_or(false);
@@ -703,10 +727,10 @@ fn kisser_read(
                         "BYTES: {:?}",
                         Packet::parse(&packet.serialize_with_linux_extended_hint(true), ext)
                     );
-                    assert_eq!(&packet.serialize_with_linux_extended_hint(true), &pb);
+                    assert_eq!(packet.serialize_with_linux_extended_hint(true), pb);
                 }
                 if let Some(f) = &mut pcap
-                    && let Err(e) = f.write(&pb)
+                    && let Err(e) = f.write(pb)
                 {
                     error!("Failed to write to pcap: {e}");
                 }
@@ -778,11 +802,12 @@ impl Driver {
     }
     // TODO: now that we have a builder, these functions should be cleaned up.
     #[must_use]
-    fn internal_new(data: state::Data, port: PortType, ext: bool) -> Self {
+    fn internal_new(data: state::Data, port: PortType, kiss_port: u8, ext: bool) -> Self {
         Self {
             eof: false,
             incoming: VecDeque::new(),
             kissport: KissPort {
+                channel: kiss_port,
                 outgoing: KissWrites::default(),
                 port,
                 incoming_kiss: VecDeque::new(),
@@ -1082,7 +1107,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(10),
-                pending.write(&mut writer, &first),
+                pending.write(&mut writer, 0, &first),
             )
             .await
             .is_err()
@@ -1093,7 +1118,7 @@ mod tests {
             reader.read_to_end(&mut bytes).await.unwrap();
             bytes
         });
-        pending.write(&mut writer, &[2, 3]).await?;
+        pending.write(&mut writer, 0, &[2, 3]).await?;
         drop(writer);
         let expected = [
             crate::kiss_encapsulate(0, &first),
@@ -1106,18 +1131,20 @@ mod tests {
 
     use super::*;
 
-    async fn client_pair() -> Result<(Client, Client)> {
+    async fn client_pair(kiss_port: u8) -> Result<(Client, Client)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let outgoing = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
         let (incoming, _) = listener.accept().await?;
-        let local = ConnectionBuilder::new(Callsign::new("LOCAL")?, PortType::Tcp(outgoing))?;
-        let remote = ConnectionBuilder::new(Callsign::new("REMOTE")?, PortType::Tcp(incoming))?;
+        let local = ConnectionBuilder::new(Callsign::new("LOCAL")?, PortType::Tcp(outgoing))?
+            .kiss_port(kiss_port)?;
+        let remote = ConnectionBuilder::new(Callsign::new("REMOTE")?, PortType::Tcp(incoming))?
+            .kiss_port(kiss_port)?;
         tokio::try_join!(local.connect(Callsign::new("REMOTE")?), remote.accept())
     }
 
     #[tokio::test]
     async fn dropped_completion_does_not_cancel_or_duplicate_write() -> Result<()> {
-        let (mut local, mut remote) = client_pair().await?;
+        let (mut local, mut remote) = client_pair(12).await?;
         drop(local.write(b"once").await?);
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(2), remote.read()).await??,
@@ -1177,7 +1204,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_reads_preserve_data_and_background_progress() -> Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let (mut local, mut remote) = client_pair().await?;
+            let (mut local, mut remote) = client_pair(0).await?;
             for _ in 0..3 {
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(1), local.read())
@@ -1204,7 +1231,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_client_disconnects_peer_without_application_reads() -> Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let (local, mut remote) = client_pair().await?;
+            let (local, mut remote) = client_pair(0).await?;
             drop(local);
             assert_eq!(remote.read().await?, Vec::<u8>::new());
             Ok::<_, Error>(())
@@ -1220,6 +1247,7 @@ mod tests {
         let mut driver = Driver::internal_new(
             state::Data::new(Callsign::new("LOCAL")?),
             PortType::Tcp(port),
+            0,
             false,
         );
         driver
@@ -1245,7 +1273,7 @@ mod tests {
     #[tokio::test]
     async fn receive_overflow_disconnects_without_blocking_protocol() -> Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let (mut local, mut remote) = client_pair().await?;
+            let (mut local, mut remote) = client_pair(0).await?;
             for byte in 0_u8..128 {
                 remote.write(&[byte]).await?.await?;
                 while local.received.len() != usize::from(byte) + 1 {
@@ -1275,7 +1303,7 @@ mod tests {
     fn kiss_status_is_ordered_fragment_safe_and_not_ax25() -> Result<()> {
         let expected = Packet::ui(Callsign::new("LOCAL")?, Callsign::new("REMOTE")?, b"hello");
         let mut input = VecDeque::from([0xc0, 6, 0x8e]);
-        assert!(kisser_read(&mut input, Some(false), None).is_empty());
+        assert!(kisser_read(&mut input, 0, Some(false), None).is_empty());
         input.extend([1, 0xc0]);
         // Reject invalid state, wrong port, unrelated hardware commands, and
         // data-shaped payloads carried by non-data KISS commands.
@@ -1285,13 +1313,35 @@ mod tests {
         input.extend(nondata);
         input.extend(crate::kiss_encapsulate(0, &expected.serialize()));
         input.extend([0xc0, 6, 0x8e, 0, 0xc0]);
-        let events = kisser_read(&mut input, Some(false), None);
+        let events = kisser_read(&mut input, 0, Some(false), None);
         assert_eq!(events.len(), 3);
         assert!(matches!(events[0], ModemEvent::ChannelBusy(true)));
         assert!(
             matches!(&events[1], ModemEvent::Packet(p) if p.packet_type == expected.packet_type)
         );
         assert!(matches!(events[2], ModemEvent::ChannelBusy(false)));
+        Ok(())
+    }
+
+    #[test]
+    fn kiss_reader_filters_ports_after_unescaping_the_header() -> Result<()> {
+        let packet = Packet::ui(
+            Callsign::new("LOCAL")?,
+            Callsign::new("REMOTE")?,
+            [0xc0, 0xdb],
+        );
+        let bytes = packet.serialize();
+        let frame = crate::kiss_encapsulate(12, &bytes);
+        assert_eq!(frame[..3], [0xc0, 0xdb, 0xdc]);
+
+        let mut input = VecDeque::from(crate::kiss_encapsulate(0, &bytes).into_vec());
+        input.extend([0xc0, 0x06, 0x8e, 1, 0xc0]);
+        input.extend(frame);
+        let events = kisser_read(&mut input, 12, Some(false), None);
+        assert!(matches!(
+            events.as_slice(),
+            [ModemEvent::Packet(received)] if received.packet_type == packet.packet_type
+        ));
         Ok(())
     }
 
@@ -1305,7 +1355,7 @@ mod tests {
             management_timeout: Duration::from_millis(100),
             ..Default::default()
         });
-        let mut driver = Driver::internal_new(data, PortType::Tcp(socket), false);
+        let mut driver = Driver::internal_new(data, PortType::Tcp(socket), 0, false);
         modem.write_all(&[0xc0, 6, 0x8e, 1, 0xc0]).await?;
         assert!(driver.next_event().await?.is_none());
         driver.process_frames().await?;
@@ -1339,7 +1389,7 @@ mod tests {
         wire.extend([b'x'; 15]);
         wire.extend([0xdb, 0, 0xc0]);
         wire.extend(crate::kiss_encapsulate(0, &expected.serialize()));
-        let packets = kisser_read(&mut wire.into(), Some(false), None);
+        let packets = kisser_read(&mut wire.into(), 0, Some(false), None);
         assert_eq!(packets.len(), 1);
         let ModemEvent::Packet(packet) = &packets[0] else {
             panic!("expected data frame");

@@ -1333,6 +1333,7 @@ impl Hub for BusHub {
 /// <https://en.wikipedia.org/wiki/KISS_(amateur_radio_protocol)>
 #[cfg(feature = "serial")]
 pub struct Kiss {
+    channel: u8,
     buf: std::collections::VecDeque<u8>,
     port: Box<dyn serialport::SerialPort>,
 }
@@ -1343,6 +1344,12 @@ impl Kiss {
     ///
     /// Currently hard coded to 9600bps 8N1.
     pub fn new(port: &str) -> Result<Self> {
+        Self::with_kiss_port(port, 0)
+    }
+
+    /// Open a serial modem on KISS channel 0 through 15.
+    pub fn with_kiss_port(port: &str, kiss_port: u8) -> Result<Self> {
+        validate_kiss_port(kiss_port)?;
         //            let mut stream = std::net::TcpStream::connect("127.0.0.1:8001")?;
         let port = serialport::new(port, 9600)
             .flow_control(serialport::FlowControl::None)
@@ -1353,6 +1360,7 @@ impl Kiss {
         port.clear(serialport::ClearBuffer::All)?;
         Ok(Self {
             buf: std::collections::VecDeque::new(),
+            channel: kiss_port,
             port,
             //        port: Box::new(stream),
         })
@@ -1372,6 +1380,11 @@ pub struct BusKiss {
 #[cfg(feature = "serial")]
 impl BusKiss {
     pub fn new(port: &str, bus: Arc<Mutex<ModemBus>>) -> Result<Self> {
+        Self::with_kiss_port(port, bus, 0)
+    }
+
+    /// Bridge the bus to KISS channel 0 through 15 on the serial modem.
+    pub fn with_kiss_port(port: &str, bus: Arc<Mutex<ModemBus>>, kiss_port: u8) -> Result<Self> {
         let rx = bus
             .lock()
             .map_err(|_| Error::MutexPoisoned)?
@@ -1379,7 +1392,7 @@ impl BusKiss {
             .add_rx();
         Ok(Self {
             id: BUSKISS_ID.fetch_add(1, Ordering::SeqCst),
-            kiss: Kiss::new(port)?,
+            kiss: Kiss::with_kiss_port(port, kiss_port)?,
             rx,
             bus,
         })
@@ -1416,10 +1429,7 @@ const KISS_FESC: u8 = 0xDB;
 const KISS_TFEND: u8 = 0xDC;
 const KISS_TFESC: u8 = 0xDD;
 
-/// Escape KISS data stream.
-///
-/// Takes a port and payload and returns escaped data packets, with `FEND` on
-/// both sides.
+/// Encapsulate a data frame on KISS port zero.
 ///
 /// Use [`kiss_encapsulate`] instead.
 ///
@@ -1432,8 +1442,8 @@ pub fn escape(bytes: &[u8]) -> Vec<u8> {
 
 /// Escape KISS data stream.
 ///
-/// Takes a port and payload and returns escaped data packets, with `FEND` on
-/// both sides.
+/// Takes a port (0 through 15) and payload and returns an escaped data frame
+/// with `FEND` on both sides. Only the low four bits of `port` are encoded.
 ///
 /// <https://en.wikipedia.org/wiki/KISS_(amateur_radio_protocol)>
 #[must_use]
@@ -1441,16 +1451,10 @@ pub fn kiss_encapsulate(port: u8, bytes: &[u8]) -> Box<[u8]> {
     // Add 10% capacity to leave room for escaped
     let mut ret = Vec::with_capacity((3 + bytes.len()) * 110 / 100);
     ret.push(KISS_FEND);
-    let p = port << 4;
-    if p == KISS_FEND {
-        ret.extend(&[KISS_FESC, KISS_TFEND]);
-    } else {
-        ret.push(p);
-    }
-    for &b in bytes {
+    for b in std::iter::once(port << 4).chain(bytes.iter().copied()) {
         match b {
-            KISS_FEND => ret.extend(vec![KISS_FESC, KISS_TFEND]),
-            KISS_FESC => ret.extend(vec![KISS_FESC, KISS_TFESC]),
+            KISS_FEND => ret.extend_from_slice(&[KISS_FESC, KISS_TFEND]),
+            KISS_FESC => ret.extend_from_slice(&[KISS_FESC, KISS_TFESC]),
             b => ret.push(b),
         }
     }
@@ -1512,6 +1516,14 @@ pub fn unescape(data: &[u8]) -> Result<Vec<u8>> {
     Ok(unescaped)
 }
 
+#[cfg(any(feature = "async", feature = "serial"))]
+fn validate_kiss_port(port: u8) -> Result<()> {
+    if port > 15 {
+        return Err(Error::Kiss(format!("KISS port {port} is outside 0..=15")));
+    }
+    Ok(())
+}
+
 /// `MeshCore` SetHardware/ChannelBusy extension, on the supported KISS port zero.
 /// Do not interpret malformed states or other hardware commands as AX.25 data.
 #[cfg(any(feature = "async", feature = "serial", test))]
@@ -1533,8 +1545,8 @@ impl Hub for Kiss {
     fn send(&mut self, frame: &[u8]) -> Result<()> {
         let parsed = Packet::parse(frame, None)?;
         debug!("Sending frame… {frame:?}: {parsed:?}");
-        // TODO: set port.
-        self.port.write_all(&kiss_encapsulate(0, frame))?;
+        self.port
+            .write_all(&kiss_encapsulate(self.channel, frame))?;
         self.port.flush()?;
         Ok(())
     }
@@ -1565,28 +1577,27 @@ impl Hub for Kiss {
                     self.buf.drain(..=a);
                     continue;
                 }
-                let command = self.buf[a + 1];
-                let bytes: Vec<_> = self
-                    .buf
-                    .iter()
-                    .skip(a + 2)
-                    .take(b - a - 2)
-                    .copied()
-                    .collect();
+                let bytes: Vec<_> = self.buf.range(a + 1..b).copied().collect();
                 self.buf.drain(..b);
                 debug!("After drain: {:?}", self.buf);
                 let bytes = unescape(&bytes)?;
-                if let Some(busy) = kiss_channel_busy(command, &bytes) {
+                let Some((&command, bytes)) = bytes.split_first() else {
+                    continue;
+                };
+                if command >> 4 != self.channel {
+                    continue;
+                }
+                if let Some(busy) = kiss_channel_busy(command, bytes) {
                     return Ok(Some(HubEvent::ChannelBusy(busy)));
                 }
-                if command != 0 {
+                if command & 0x0f != 0 {
                     continue;
                 }
                 if bytes.len() > 14 {
                     debug!("Found from (not yet unescaped) from {a} to {b}: {bytes:?}");
-                    let packet = Packet::parse(&bytes, None)?;
+                    let packet = Packet::parse(bytes, None)?;
                     debug!("... Decoded as: {packet:?}");
-                    return Ok(Some(HubEvent::Frame(bytes)));
+                    return Ok(Some(HubEvent::Frame(bytes.to_vec())));
                 }
             }
         }
