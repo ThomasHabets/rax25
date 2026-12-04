@@ -2,8 +2,8 @@
 
 Rust library for AX.25 connected mode.
 
-https://github.com/ThomasHabets/rax25
-https://blog.habets.se/2024/09/An-AX.25-implementation-in-Rust.html
+* <https://github.com/ThomasHabets/rax25>
+* <https://blog.habets.se/2026/12/The-complete-AX.25-stack.html>
 
 ## Status
 

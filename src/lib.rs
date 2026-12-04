@@ -1,7 +1,7 @@
 //! rax25 - Rust AX.25 connected more library.
 //!
 //! * <https://github.com/ThomasHabets/rax25>
-//! * <https://blog.habets.se/2024/09/An-AX.25-implementation-in-Rust.html>
+//! * <https://blog.habets.se/2026/12/The-complete-AX.25-stack.html>
 //!
 //! Includes an AGW server for use with KISS modems.
 //!
