@@ -1418,13 +1418,35 @@ const KISS_TFESC: u8 = 0xDD;
 
 /// Escape KISS data stream.
 ///
+/// Takes a port and payload and returns escaped data packets, with `FEND` on
+/// both sides.
+///
+/// Use [`kiss_encapsulate`] instead.
+///
 /// <https://en.wikipedia.org/wiki/KISS_(amateur_radio_protocol)>
 #[must_use]
+#[deprecated(since = "0.3.3")]
 pub fn escape(bytes: &[u8]) -> Vec<u8> {
+    kiss_encapsulate(0, bytes).to_vec()
+}
+
+/// Escape KISS data stream.
+///
+/// Takes a port and payload and returns escaped data packets, with `FEND` on
+/// both sides.
+///
+/// <https://en.wikipedia.org/wiki/KISS_(amateur_radio_protocol)>
+#[must_use]
+pub fn kiss_encapsulate(port: u8, bytes: &[u8]) -> Box<[u8]> {
     // Add 10% capacity to leave room for escaped
     let mut ret = Vec::with_capacity((3 + bytes.len()) * 110 / 100);
     ret.push(KISS_FEND);
-    ret.push(0); // TODO: port
+    let p = port << 4;
+    if p == KISS_FEND {
+        ret.extend(&[KISS_FESC, KISS_TFEND]);
+    } else {
+        ret.push(p);
+    }
     for &b in bytes {
         match b {
             KISS_FEND => ret.extend(vec![KISS_FESC, KISS_TFEND]),
@@ -1433,7 +1455,7 @@ pub fn escape(bytes: &[u8]) -> Vec<u8> {
         }
     }
     ret.push(KISS_FEND);
-    ret
+    ret.into()
 }
 
 /// Find frames from a KISS stream.
@@ -1511,7 +1533,8 @@ impl Hub for Kiss {
     fn send(&mut self, frame: &[u8]) -> Result<()> {
         let parsed = Packet::parse(frame, None)?;
         debug!("Sending frame… {frame:?}: {parsed:?}");
-        self.port.write_all(&escape(frame))?;
+        // TODO: set port.
+        self.port.write_all(&kiss_encapsulate(0, frame))?;
         self.port.flush()?;
         Ok(())
     }
@@ -1615,7 +1638,7 @@ mod tests {
         assert!(matches!(unescape(&[KISS_FESC]), Err(Error::Kiss(_))));
         assert!(matches!(unescape(&[KISS_FESC, 0]), Err(Error::Kiss(_))));
         let payload: Vec<u8> = (0..=255).collect();
-        let frame = escape(&payload);
+        let frame = kiss_encapsulate(0, &payload);
         assert_eq!(unescape(&frame[2..frame.len() - 1])?, payload);
         assert_eq!(unescape(&[])?, []);
         Ok(())

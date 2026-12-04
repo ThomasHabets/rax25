@@ -453,7 +453,7 @@ impl KissPort {
 /// Pending KISS writes live outside the futures driving them.
 #[derive(Default)]
 pub(crate) struct KissWrites {
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<Box<[u8]>>,
     offset: usize,
 }
 
@@ -463,7 +463,8 @@ impl KissWrites {
         port: &mut (impl AsyncWrite + Unpin),
         bytes: &[u8],
     ) -> Result<()> {
-        self.frames.push_back(crate::escape(bytes));
+        // TODO: set the port.
+        self.frames.push_back(crate::kiss_encapsulate(0, bytes));
         self.flush(port).await
     }
 
@@ -1094,7 +1095,11 @@ mod tests {
         });
         pending.write(&mut writer, &[2, 3]).await?;
         drop(writer);
-        let expected = [crate::escape(&first), crate::escape(&[2, 3])].concat();
+        let expected = [
+            crate::kiss_encapsulate(0, &first),
+            crate::kiss_encapsulate(0, &[2, 3]),
+        ]
+        .concat();
         assert_eq!(receive.await.unwrap(), expected);
         Ok(())
     }
@@ -1275,10 +1280,10 @@ mod tests {
         // Reject invalid state, wrong port, unrelated hardware commands, and
         // data-shaped payloads carried by non-data KISS commands.
         input.extend([0xc0, 6, 0x8e, 2, 0xc0, 0x16, 0x8e, 0, 0xc0]);
-        let mut nondata = crate::escape(&expected.serialize());
+        let mut nondata = crate::kiss_encapsulate(0, &expected.serialize());
         nondata[1] = 6;
         input.extend(nondata);
-        input.extend(crate::escape(&expected.serialize()));
+        input.extend(crate::kiss_encapsulate(0, &expected.serialize()));
         input.extend([0xc0, 6, 0x8e, 0, 0xc0]);
         let events = kisser_read(&mut input, Some(false), None);
         assert_eq!(events.len(), 3);
@@ -1333,7 +1338,7 @@ mod tests {
         let mut wire = vec![0xc0, 0];
         wire.extend([b'x'; 15]);
         wire.extend([0xdb, 0, 0xc0]);
-        wire.extend(crate::escape(&expected.serialize()));
+        wire.extend(crate::kiss_encapsulate(0, &expected.serialize()));
         let packets = kisser_read(&mut wire.into(), Some(false), None);
         assert_eq!(packets.len(), 1);
         let ModemEvent::Packet(packet) = &packets[0] else {

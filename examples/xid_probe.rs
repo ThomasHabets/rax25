@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rax25::{
     Addr, Callsign, CommandResponse, Packet, PacketType, PollFinal, Xid,
-    r#async::connect_kiss_endpoint, escape, parse_duration,
+    r#async::connect_kiss_endpoint, kiss_encapsulate, parse_duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -141,7 +141,8 @@ async fn probe<T: AsyncRead + AsyncWrite + Unpin>(
     retries: u32,
 ) -> Result<Xid> {
     anyhow::ensure!(!timeout.is_zero(), "timeout must be nonzero");
-    let query = escape(
+    let query = kiss_encapsulate(
+        0,
         &Packet::xid(
             local.clone(),
             peer.clone(),
@@ -252,7 +253,8 @@ mod tests {
     }
     async fn query(server: &mut DuplexStream) {
         let (local, peer) = addresses();
-        let expected = escape(
+        let expected = kiss_encapsulate(
+            0,
             &Packet::xid(local, peer, CommandResponse::Command, PollFinal::Set, None)
                 .serialize_with_linux_extended_hint(false),
         );
@@ -347,10 +349,10 @@ mod tests {
                 ),
             ] {
                 wire.extend_from_slice(
-                    &escape(&packet.serialize_with_linux_extended_hint(false))[1..],
+                    &kiss_encapsulate(0, &packet.serialize_with_linux_extended_hint(false))[1..],
                 );
             }
-            let mut nondata = escape(&reply(None));
+            let mut nondata = kiss_encapsulate(0, &reply(None));
             nondata[1] = 1;
             wire.extend(nondata);
             let parameters = XidParameters {
@@ -358,7 +360,7 @@ mod tests {
                 retries: Some(7),
                 ..XidParameters::default()
             };
-            wire.extend_from_slice(&escape(&reply(Some(parameters)))[1..]);
+            wire.extend_from_slice(&kiss_encapsulate(0, &reply(Some(parameters)))[1..]);
             for byte in wire {
                 server.write_all(&[byte]).await.unwrap();
                 tokio::task::yield_now().await;
@@ -376,7 +378,10 @@ mod tests {
             for _ in 0..3 {
                 query(&mut server).await;
             }
-            server.write_all(&escape(&reply(None))).await.unwrap();
+            server
+                .write_all(&kiss_encapsulate(0, &reply(None)))
+                .await
+                .unwrap();
         });
         assert!(run(&mut client, 20, 2).await.unwrap().parameters.is_none());
         task.await.unwrap();
@@ -391,7 +396,7 @@ mod tests {
                 if let Some(control) = control {
                     let mut raw = reply(None);
                     raw[14] = control;
-                    server.write_all(&escape(&raw)).await.unwrap();
+                    server.write_all(&kiss_encapsulate(0, &raw)).await.unwrap();
                 }
             });
             let error = run(&mut client, 5000, 3).await.unwrap_err();
