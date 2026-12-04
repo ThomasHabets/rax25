@@ -260,7 +260,7 @@ mod tests {
         );
         let mut actual = vec![0; expected.len()];
         server.read_exact(&mut actual).await.unwrap();
-        assert_eq!(actual, expected); // Only an information-free XID, never SABM.
+        assert_eq!(actual, expected.as_ref()); // Only an information-free XID, never SABM.
     }
     fn reply(parameters: Option<XidParameters>) -> Vec<u8> {
         let (local, peer) = addresses();
