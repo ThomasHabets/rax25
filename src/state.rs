@@ -19,12 +19,9 @@ use log::{debug, error, warn};
 use crate::Addr;
 use crate::Result;
 use crate::{
-    Callsign, CommandResponse, Disc, Dm, Frmr, Iframe, Packet, PacketType, PollFinal, Rej, Rnr, Rr,
-    Sabm, Sabme, Srej, Test, Ua, Ui, Xid,
+    Callsign, CommandResponse, Disc, Dm, Experiment, Frmr, Iframe, Packet, PacketType, PollFinal,
+    Rej, Rnr, Rr, Sabm, Sabme, Srej, Test, Ua, Ui, Xid,
 };
-
-// TODO: skip re-exporting here.
-pub use crate::Experiment;
 
 #[path = "negotiation.rs"]
 pub mod negotiation;

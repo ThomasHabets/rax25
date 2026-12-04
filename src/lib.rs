@@ -58,6 +58,7 @@ pub mod engine;
 /// A set of experiments to enable on the implementation outside of the official
 /// spec.
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, clap::ValueEnum)]
+#[non_exhaustive]
 pub enum Experiment {
     /// Normally, when an iframe arrives with a new ACK value, that will
     /// register the ACK just fine and deliver the data. But it doesn't cause
