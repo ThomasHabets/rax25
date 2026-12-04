@@ -23,6 +23,9 @@ use crate::{
     Sabm, Sabme, Srej, Test, Ua, Ui, Xid,
 };
 
+// TODO: skip re-exporting here.
+pub use crate::Experiment;
+
 #[path = "negotiation.rs"]
 pub mod negotiation;
 pub use negotiation::{NegotiatedParameters, RejectMode, XidConfig};
@@ -577,39 +580,6 @@ pub struct Data {
     iframe_resend_queue: VecDeque<Iframe>,
 
     pub(crate) experiments: HashSet<Experiment>,
-}
-
-/// A set of experiments to enable on the implementation outside of the official
-/// spec.
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, clap::ValueEnum)]
-pub enum Experiment {
-    /// Normally, when an iframe arrives with a new ACK value, that will
-    /// register the ACK just fine and deliver the data. But it doesn't cause
-    /// the retry counter to reset.
-    ///
-    /// So even though both peers may be getting data through and make progress,
-    /// they may both "give up" and end the connection with a DM.
-    ///
-    /// That kind of makes sense, in that an RR response means "I heard you".
-    /// But so does an iframe with a new sequence number.
-    ///
-    /// <https://github.com/packethacking/ax25spec/issues/9>
-    ResetRetryOnAckUpdate,
-    /// Normally, we only retransmit if we get an RR response. But if we are
-    /// waiting for an RR response, and we get an RR command, why not issue the
-    /// retransmit right now.
-    ///
-    /// <https://github.com/packethacking/ax25spec/issues/8>
-    ResendOnRrCommand,
-    /// Normally there's no way to tell if a frame is using extended or standard
-    /// frame numbers. Linux indicates this by clearing the reserved address bit
-    /// of the source address.
-    ///
-    /// This experiment duplicates that behavior.
-    ///
-    /// This is mostly useful for people monitoring, who did not see if the
-    /// connection started with SABM or SABME.
-    LinuxExtendedHint,
 }
 
 impl Data {
