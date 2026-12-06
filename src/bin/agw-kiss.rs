@@ -1,4 +1,4 @@
-//! Single-port AGW packet engine using an external KISS modem.
+//! Multiport AGW packet engine using an external KISS modem.
 use std::collections::{HashMap, VecDeque};
 
 use agw::r#async::AGWServer;
@@ -8,7 +8,10 @@ use clap::{ArgGroup, Parser};
 use log::info;
 use rax25::{
     Callsign,
-    engine::{Command, LinkEvent, Notification, OwnerId, PacketEngine, Route},
+    engine::{
+        Command, KISS_PORT_COUNT, LinkEvent, Notification, OwnerId, PacketEngine, PortCommand,
+        PortNotification, Route,
+    },
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_serial::SerialPortBuilderExt;
@@ -112,9 +115,9 @@ fn call(c: &Callsign) -> Result<agw::Call> {
     Ok(agw::Call::from_bytes(c.call().as_bytes())?)
 }
 
-async fn submit(engine: &mpsc::Sender<Command>, command: Command) -> Result<()> {
+async fn submit(engine: &mpsc::Sender<PortCommand>, port: Port, command: Command) -> Result<()> {
     engine
-        .send(command)
+        .send((port.0 - 1, command))
         .await
         .map_err(|_| anyhow::anyhow!("modem engine stopped"))
 }
@@ -126,7 +129,7 @@ async fn submit(engine: &mpsc::Sender<Command>, command: Command) -> Result<()> 
 async fn request(
     owner: OwnerId,
     packet: Packet,
-    engine: &mpsc::Sender<Command>,
+    engine: &mpsc::Sender<PortCommand>,
     extended: bool,
 ) -> Result<Option<Packet>> {
     Ok(match packet {
@@ -135,19 +138,21 @@ async fn request(
             minor: 127,
         }),
         Packet::PortInfoQuery => Some(Packet::PortInfoReply(PortsInfo {
-            count: 1,
-            ports: vec![PortInfo {
-                port: Port(1),
-                descr: "rax25 KISS channel 0".into(),
-            }],
+            count: KISS_PORT_COUNT.into(),
+            ports: (0..KISS_PORT_COUNT)
+                .map(|channel| PortInfo {
+                    port: Port(channel + 1),
+                    descr: format!("rax25 KISS channel {channel}"),
+                })
+                .collect(),
         })),
-        Packet::PortCapQuery(Port(1)) => {
+        Packet::PortCapQuery(port @ Port(1..=KISS_PORT_COUNT)) => {
             let (reply, rx) = oneshot::channel();
-            submit(engine, Command::Active(reply)).await?;
+            submit(engine, port, Command::Active(reply)).await?;
             // KISS does not report radio settings. These are conventional
             // defaults, not measurements or inferred serial baud rates.
             Some(Packet::PortCapReply {
-                port: Port(1),
+                port,
                 caps: PortCaps {
                     rate: Baud::B1200,
                     traffic_level: None,
@@ -162,11 +167,12 @@ async fn request(
             })
         }
         Packet::RegisterCallsign(port, call) => {
-            let success = port == Port(1) && {
+            let success = (1..=KISS_PORT_COUNT).contains(&port.0) && {
                 if let Ok(local) = Callsign::new(call.as_str()) {
                     let (reply, rx) = oneshot::channel();
                     submit(
                         engine,
+                        port,
                         Command::Listen {
                             owner,
                             local,
@@ -191,7 +197,7 @@ async fn request(
             src,
             dst,
         } => {
-            if port != Port(1) || !matches!(pid, Pid(0 | 0xf0)) {
+            if !(1..=KISS_PORT_COUNT).contains(&port.0) || !matches!(pid, Pid(0 | 0xf0)) {
                 Some(Packet::ConnectionFailed {
                     port,
                     pid,
@@ -202,6 +208,7 @@ async fn request(
             } else {
                 submit(
                     engine,
+                    port,
                     Command::Connect {
                         owner,
                         route: route(&src, &dst)?,
@@ -214,7 +221,7 @@ async fn request(
             }
         }
         Packet::ConnectVia {
-            port: Port(1),
+            port: port @ Port(1..=KISS_PORT_COUNT),
             pid: Pid(0 | 0xf0),
             src,
             dst,
@@ -229,6 +236,7 @@ async fn request(
             }
             submit(
                 engine,
+                port,
                 Command::Connect {
                     owner,
                     route: route(&src, &dst)?,
@@ -240,7 +248,7 @@ async fn request(
             None
         }
         Packet::Data {
-            port: Port(1),
+            port: port @ Port(1..=KISS_PORT_COUNT),
             pid: Pid(0 | 0xf0),
             src,
             dst,
@@ -248,6 +256,7 @@ async fn request(
         } => {
             submit(
                 engine,
+                port,
                 Command::Write {
                     owner,
                     route: route(&src, &dst)?,
@@ -258,7 +267,7 @@ async fn request(
             None
         }
         Packet::ConnectViaMarked {
-            port: Port(1),
+            port: port @ Port(1..=KISS_PORT_COUNT),
             pid: Pid(0 | 0xf0),
             src,
             dst,
@@ -277,6 +286,7 @@ async fn request(
             }
             submit(
                 engine,
+                port,
                 Command::Connect {
                     owner,
                     route: route(&src, &dst)?,
@@ -288,13 +298,14 @@ async fn request(
             None
         }
         Packet::Disconnect {
-            port: Port(1),
+            port: port @ Port(1..=KISS_PORT_COUNT),
             src,
             dst,
             ..
         } => {
             submit(
                 engine,
+                port,
                 Command::Disconnect {
                     owner,
                     route: route(&src, &dst)?,
@@ -304,7 +315,7 @@ async fn request(
             None
         }
         Packet::Unproto {
-            port: Port(1),
+            port: port @ Port(1..=KISS_PORT_COUNT),
             pid,
             src,
             dst,
@@ -312,6 +323,7 @@ async fn request(
         } => {
             submit(
                 engine,
+                port,
                 Command::Ui {
                     local: Callsign::new(src.as_str())?,
                     remote: Callsign::new(dst.as_str())?,
@@ -322,10 +334,11 @@ async fn request(
             .await?;
             None
         }
-        Packet::FramesOutstandingPortQuery(Port(1)) => {
+        Packet::FramesOutstandingPortQuery(port @ Port(1..=KISS_PORT_COUNT)) => {
             let (reply, rx) = oneshot::channel();
             submit(
                 engine,
+                port,
                 Command::Pending {
                     owner,
                     route: None,
@@ -333,11 +346,12 @@ async fn request(
                 },
             )
             .await?;
-            Some(Packet::FramesOutstandingPortReply(Port(1), rx.await?))
+            Some(Packet::FramesOutstandingPortReply(port, rx.await?))
         }
-        Packet::UnregisterCallsign(Port(1), src) => {
+        Packet::UnregisterCallsign(port @ Port(1..=KISS_PORT_COUNT), src) => {
             submit(
                 engine,
+                port,
                 Command::Unlisten {
                     owner,
                     local: Callsign::new(src.as_str())?,
@@ -347,13 +361,14 @@ async fn request(
             None
         }
         Packet::FramesOutstandingConnectionQuery {
-            port: Port(1),
+            port: port @ Port(1..=KISS_PORT_COUNT),
             src,
             dst,
         } => {
             let (reply, rx) = oneshot::channel();
             submit(
                 engine,
+                port,
                 Command::Pending {
                     owner,
                     route: Some(route(&src, &dst)?),
@@ -362,7 +377,7 @@ async fn request(
             )
             .await?;
             Some(Packet::FramesOutstandingConnectionReply {
-                port: Port(1),
+                port,
                 src,
                 dst,
                 count: u32::try_from(rx.await?)?,
@@ -378,10 +393,10 @@ async fn request(
 // Process an update from the engine.
 //
 // Return a packet to to be sent to the AGW client in response.
-fn notification(n: Notification) -> Result<(OwnerId, Packet)> {
+fn notification(kiss_port: u8, n: Notification) -> Result<(OwnerId, Packet)> {
     let src = call(&n.route.remote)?;
     let dst = call(&n.route.local)?;
-    let port = Port(1);
+    let port = Port(kiss_port + 1);
     let pid = Pid(0xf0);
     let packet = match n.event {
         LinkEvent::Connected { incoming: true } => Packet::IncomingConnect {
@@ -423,8 +438,8 @@ fn notification(n: Notification) -> Result<(OwnerId, Packet)> {
 // Run the AGW server loop, forever.
 async fn serve(
     listener: tokio::net::TcpListener,
-    engine: mpsc::Sender<Command>,
-    mut events: mpsc::Receiver<Notification>,
+    engine: mpsc::Sender<PortCommand>,
+    mut events: mpsc::Receiver<PortNotification>,
     extended: bool,
 ) -> Result<()> {
     // Comms from clients to this main loop.
@@ -496,13 +511,13 @@ async fn serve(
             // A notable event happened in the AX.25 processing, such as a
             // connection having been established.
             event = events.recv() => {
-                let Some(event) = event else {
+                let Some((kiss_port, event)) = event else {
                     for (_, client) in clients.drain() {
                         client.finish().await;
                     }
                     return Ok(());
                 };
-                Some(notification(event)?)
+                Some(notification(kiss_port, event)?)
             }
 
             // Notify engine to clean up disconnected clients.
@@ -510,7 +525,7 @@ async fn serve(
                 // Keep draining link events while cleanup waits for command
                 // capacity; awaiting it inline could deadlock a full engine.
                 if let Ok(permit) = permit {
-                    permit.send(cleanup.pop_front().expect("nonempty cleanup queue"));
+                    permit.send((0, Command::RemoveOwner(cleanup.pop_front().expect("nonempty cleanup queue"))));
                 } else {
                     cleanup.clear();
                 }
@@ -523,7 +538,7 @@ async fn serve(
                 match input {
                     Some(Input::Gone(id)) => {
                         if clients.remove(&id).is_some() {
-                            cleanup.push_back(Command::RemoveOwner(id));
+                            cleanup.push_back(id);
                         }
                         None
                     }
@@ -547,7 +562,7 @@ async fn serve(
                 .is_some_and(|tx| tx.try_send(packet).is_err())
         {
             clients.remove(&id);
-            cleanup.push_back(Command::RemoveOwner(id));
+            cleanup.push_back(id);
         }
     }
 }
@@ -576,7 +591,7 @@ async fn main() -> Result<()> {
         )
     };
     let listener = tokio::net::TcpListener::bind(&opt.listen).await?;
-    let (mut engine, commands, events) = PacketEngine::new();
+    let (mut engine, commands, events) = PacketEngine::new_multiport();
     engine.set_srej(!opt.no_srej);
     if opt.xid_after_connect {
         engine.set_xid_after_connect(rax25::XidConfig::default())?;

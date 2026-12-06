@@ -34,22 +34,22 @@ async fn exchange(
     extended: bool,
     outgoing: bool,
     xid: XidTiming,
+    kiss_port: u8,
 ) -> Result<()> {
     let kiss = TcpListener::bind("127.0.0.1:0").await?;
     let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut cmd = Command::new(binary);
     let capture = binary.parent().unwrap().join(format!(
-        "agw-test-{}-{extended}-{outgoing}-{xid:?}.pcap",
+        "agw-test-{}-{extended}-{outgoing}-{xid:?}-{kiss_port:?}.pcap",
         std::process::id()
     ));
-    cmd.arg("--capture").arg(&capture);
     if xid != XidTiming::Disabled {
         cmd.arg("--xid");
     }
     if xid == XidTiming::AfterConnect {
         cmd.arg("--xid-after-connect");
     }
-    cmd.args([
+    cmd.arg("--capture").arg(&capture).args([
         "--tcp",
         &kiss.local_addr()?.to_string(),
         "--listen",
@@ -67,10 +67,12 @@ async fn exchange(
         }
     };
     let mut client = AGWServer::new(socket);
-    prepare(&mut client, address).await?;
+    let port = Port(kiss_port + 1);
+    prepare(&mut client, address, port).await?;
     let native = async {
         let mut builder = ConnectionBuilder::new(Callsign::new("REMOTE")?, PortType::Tcp(modem))?
-            .extended(Some(extended));
+            .extended(Some(extended))
+            .kiss_port(kiss_port)?;
         if xid != XidTiming::Disabled {
             builder = builder.xid(rax25::XidConfig::default());
         }
@@ -88,7 +90,7 @@ async fn exchange(
         if outgoing {
             client
                 .send(&Packet::Connect {
-                    port: Port(1),
+                    port,
                     pid: Pid(0xf0),
                     src: call("LOCAL"),
                     dst: call("REMOTE"),
@@ -97,27 +99,35 @@ async fn exchange(
         }
         let established = client.recv().await?;
         ensure!(
-            if outgoing {
-                matches!(established, Packet::ConnectionEstablished { .. })
-            } else {
-                matches!(established, Packet::IncomingConnect { .. })
-            },
+            matches!(
+                (outgoing, &established),
+                (true, Packet::ConnectionEstablished { port: reply_port, .. })
+                    | (false, Packet::IncomingConnect { port: reply_port, .. }) if *reply_port == port
+            ),
             "unexpected establishment (extended={extended}, outgoing={outgoing}, xid={xid:?}): {established:?}"
         );
-        let Packet::Data { src, dst, data, .. } = client.recv().await? else {
-            anyhow::bail!("expected connected data");
+        let data = match client.recv().await? {
+            Packet::Data {
+                port: reply_port,
+                src,
+                dst,
+                data,
+                ..
+            } if reply_port == port && src == call("REMOTE") && dst == call("LOCAL") => data,
+            reply => anyhow::bail!("unexpected connected data: {reply:?}"),
         };
-        ensure!(src == call("REMOTE") && dst == call("LOCAL"));
         client
             .send(&Packet::Data {
-                port: Port(1),
+                port,
                 pid: Pid(0xf0),
-                src: dst,
-                dst: src,
+                src: call("LOCAL"),
+                dst: call("REMOTE"),
                 data,
             })
             .await?;
-        ensure!(matches!(client.recv().await?, Packet::Disconnect { .. }));
+        ensure!(
+            matches!(client.recv().await?, Packet::Disconnect { port: reply_port, .. } if reply_port == port)
+        );
         Ok::<_, anyhow::Error>(())
     };
     tokio::try_join!(native, application)?;
@@ -194,7 +204,7 @@ fn check_capture(capture: &std::path::Path, extended: bool, xid: XidTiming) -> R
     Ok(())
 }
 
-async fn prepare(client: &mut AGWServer, address: std::net::SocketAddr) -> Result<()> {
+async fn prepare(client: &mut AGWServer, address: std::net::SocketAddr, port: Port) -> Result<()> {
     let bytes = Packet::VersionQuery.serialize()?;
     client.get_mut().write_all(&bytes[..10]).await?;
     sleep(Duration::from_millis(10)).await;
@@ -204,10 +214,10 @@ async fn prepare(client: &mut AGWServer, address: std::net::SocketAddr) -> Resul
     ensure!(matches!(client.recv().await?, Packet::VersionReply { .. }));
     client.send(&Packet::PortInfoQuery).await?;
     ensure!(
-        matches!(client.recv().await?, Packet::PortInfoReply(info) if info.count == 1 && info.ports[0].port == Port(1))
+        matches!(client.recv().await?, Packet::PortInfoReply(info) if info.count == 16 && info.ports.iter().map(|entry| entry.port).eq((1..=16).map(Port)))
     );
     client
-        .send(&Packet::RegisterCallsign(Port(1), call("LOCAL")))
+        .send(&Packet::RegisterCallsign(port, call("LOCAL")))
         .await?;
     ensure!(matches!(
         client.recv().await?,
@@ -215,31 +225,39 @@ async fn prepare(client: &mut AGWServer, address: std::net::SocketAddr) -> Resul
     ));
     let mut second = AGWServer::new(TcpStream::connect(address).await?);
     second
-        .send(&Packet::RegisterCallsign(Port(1), call("LOCAL")))
+        .send(&Packet::RegisterCallsign(port, call("LOCAL")))
         .await?;
     ensure!(matches!(
         second.recv().await?,
         Packet::RegisterCallsignReply { success: false, .. }
     ));
+    let other_port = Port(port.0 % 16 + 1);
+    second
+        .send(&Packet::RegisterCallsign(other_port, call("LOCAL")))
+        .await?;
+    ensure!(matches!(
+        second.recv().await?,
+        Packet::RegisterCallsignReply { port, success: true, .. } if port == other_port
+    ));
     client
-        .send(&Packet::UnregisterCallsign(Port(1), call("LOCAL")))
+        .send(&Packet::UnregisterCallsign(port, call("LOCAL")))
         .await?;
     client.send(&Packet::VersionQuery).await?;
     let _ = client.recv().await?;
     second
-        .send(&Packet::RegisterCallsign(Port(1), call("LOCAL")))
+        .send(&Packet::RegisterCallsign(port, call("LOCAL")))
         .await?;
     ensure!(matches!(
         second.recv().await?,
         Packet::RegisterCallsignReply { success: true, .. }
     ));
     second
-        .send(&Packet::UnregisterCallsign(Port(1), call("LOCAL")))
+        .send(&Packet::UnregisterCallsign(port, call("LOCAL")))
         .await?;
     second.send(&Packet::VersionQuery).await?;
     let _ = second.recv().await?;
     client
-        .send(&Packet::RegisterCallsign(Port(1), call("LOCAL")))
+        .send(&Packet::RegisterCallsign(port, call("LOCAL")))
         .await?;
     ensure!(matches!(
         client.recv().await?,
@@ -263,11 +281,22 @@ async fn agw_incoming_and_outgoing_native_interop() -> Result<()> {
                 }
                 timeout(
                     Duration::from_secs(15),
-                    exchange(binary, extended, outgoing, xid),
+                    exchange(binary, extended, outgoing, xid, 0),
                 )
                 .await??;
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn agw_maps_wire_port_to_kiss_port() -> Result<()> {
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_agw-kiss"));
+    timeout(
+        Duration::from_secs(15),
+        exchange(binary, false, true, XidTiming::Disabled, 12),
+    )
+    .await??;
     Ok(())
 }

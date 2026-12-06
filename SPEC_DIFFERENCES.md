@@ -86,9 +86,9 @@ Bug assessments here are implementation notes, not official errata.
 
 ### KISS Port Selection
 
-Each native async connection, shared packet engine, or serial KISS interface
-uses one KISS port (0 through 15, default 0). Incoming frames on other ports
-are ignored. The KISS command byte is escaped along with the payload, including
+Native async connections, serial KISS interfaces, and single-port packet
+engines use one KISS port (0 through 15, default 0). Incoming frames on other
+ports are ignored. The KISS command byte is escaped along with the payload, including
 the data command on port 12. The MeshCore ChannelBusy extension below applies
 to port zero.
 
@@ -113,18 +113,31 @@ during transmit. It's up to the modem to correctly notifiy this.
 
 ### Shared AGW Packet Engine
 
-The async packet engine shares one KISS channel across independently timed
-AX.25 links. AGW application registration and ownership are local routing
-policy, not over-the-air protocol extensions. Outgoing digipeater paths are
-attached to all link packets; responses reverse the incoming path and clear
-its repeated bits. Serialization preserves digipeater H bits, including
-marked routes supplied through the Dire Wolf-compatible AGW CALL* extension.
+The AGW server maps wire ports 0 through 15 to the corresponding KISS channels
+on one modem. It advertises all 16 ports because KISS cannot discover which
+channels the modem supports.
+
+Link state, timers, registrations, and queue queries are scoped to the selected channel.
+
+AGW application registration and ownership are local routing policy, not
+over-the-air protocol extensions.
+
+Outgoing digipeater paths are attached to all link packets; responses reverse
+the incoming path and clear its repeated bits.
+
+Serialization preserves digipeater H bits, including marked routes supplied
+through the Dire Wolf-compatible AGW CALL* extension.
+
 Incoming frames are accepted only after all digipeaters have repeated them.
-AGW connected streams use PID 0xf0. Queue reports count buffered and
-unacknowledged AX.25 frames, since KISS does not expose the hardware TX queue.
+
+AGW connected streams use PID 0xf0.
+
+Queue reports count buffered and unacknowledged AX.25 frames, since KISS does
+not expose the hardware TX queue.
+
 The AGW binary's `--xid` enables XID negotiation and legacy fallback.
-`--xid-after-connect` defers XID until after link setup for peers such as
-Dire Wolf 1.7; `--extended` selects the requested outgoing mode.
+`--xid-after-connect` defers XID until after link setup for peers such as Dire
+Wolf 1.7; `--extended` selects the requested outgoing mode.
 
 ### Linux Extended-Sequence Indicator
 

@@ -170,10 +170,10 @@ sequence; retransmission timing can still change that sequence.
 
 ## AGW Server
 
-The `agw-kiss` binary is the default target for `cargo run`. It serves one AGW
-port over one KISS modem. Library users can omit the `agw` feature by
-disabling default features.
-The existing client examples still use rax25 directly, not AGW.
+The `agw-kiss` binary is the default target for `cargo run`. It serves AGW ports
+over one KISS modem. Library users can omit the `agw` feature by disabling
+default features.
+The included client examples still use rax25 directly, not AGW.
 
 ```shell
 cargo run -- --tcp localhost:8001 --listen 127.0.0.1:8000 --capture agw.pcap
@@ -188,8 +188,12 @@ the peer's SABM/SABME. Add `--xid` to negotiate parameters before outgoing
 connections, using modulo-8 by default or modulo-128 with `-e`. Use
 `--xid --xid-after-connect` to negotiate only after SABM(E)/UA, as needed
 by Dire Wolf 1.7. Peers without
-XID support use the library's standard-mode fallback. API `Port(1)` maps to
-wire port zero and KISS channel zero.
+XID support use the library's standard-mode fallback. AGW wire ports 0–15
+map directly to KISS channels 0–15 on either serial or TCP. In the Rust
+`agw` API, `Port(1)` selects wire port 0 and `Port(16)` selects wire port
+15. KISS provides no channel discovery, so the server advertises all 16
+ports. Select a channel supported by the modem. Captures contain AX.25 frames
+from all channels in one pcap file.
 Connected streams use PID 0xf0; monitoring, raw mode, heard lists, authentication
 and nonstandard connected PIDs are not implemented. Bind only to trusted hosts.
 

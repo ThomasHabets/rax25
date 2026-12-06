@@ -1,5 +1,5 @@
-//! Shared, single-channel KISS packet engine. The transport is owned once;
-//! each callsign pair has its own AX.25 state machine and timers.
+//! Shared KISS packet engine. Each port and callsign pair has its own AX.25
+//! state machine and timers on a single modem transport.
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use tokio::io::AsyncReadExt;
@@ -168,31 +168,73 @@ impl Link {
     }
 }
 
+/// Number of channels representable in a KISS command byte.
+pub const KISS_PORT_COUNT: u8 = 16;
+
+/// A zero-based KISS port and its engine command.
+pub type PortCommand = (u8, Command);
+
+/// A zero-based KISS port and its engine notification.
+pub type PortNotification = (u8, Notification);
+
+#[derive(Default)]
+struct Channel {
+    busy: bool,
+    listeners: HashMap<Callsign, OwnerId>,
+    links: HashMap<Route, Link>,
+}
+
+enum EngineChannels {
+    Single {
+        commands: mpsc::Receiver<Command>,
+        events: mpsc::Sender<Notification>,
+    },
+    Multiple {
+        commands: mpsc::Receiver<PortCommand>,
+        events: mpsc::Sender<PortNotification>,
+    },
+}
+
+impl EngineChannels {
+    async fn recv(&mut self, default_port: u8) -> Option<PortCommand> {
+        match self {
+            Self::Single { commands, .. } => commands.recv().await.map(|cmd| (default_port, cmd)),
+            Self::Multiple { commands, .. } => commands.recv().await,
+        }
+    }
+
+    async fn send(&self, port: u8, event: Notification) -> Result<()> {
+        match self {
+            Self::Single { events, .. } => events.send(event).await.is_ok(),
+            Self::Multiple { events, .. } => events.send((port, event)).await.is_ok(),
+        }
+        .then_some(())
+        .ok_or(crate::Error::QueueFull)
+    }
+}
+
 /// An engine and bounded command/event channels. Drive `run` continuously.
 pub struct PacketEngine {
     kiss_port: u8,
-    channel_busy: bool,
     srej: bool,
     outgoing: crate::r#async::KissWrites,
-    commands: mpsc::Receiver<Command>,
-    events: mpsc::Sender<Notification>,
-    listeners: HashMap<Callsign, OwnerId>,
-    links: HashMap<Route, Link>,
+    io: EngineChannels,
+    channels: [Channel; KISS_PORT_COUNT as usize],
     capture: Option<crate::pcap::PcapWriter>,
     xid: Option<crate::XidConfig>,
     xid_after_connect: bool,
-
-    experiments: std::collections::HashSet<Experiment>,
+    experiments: HashSet<Experiment>,
 }
 impl PacketEngine {
-    fn set_channel_busy(&mut self, busy: bool) {
-        self.channel_busy = busy;
-        for link in self.links.values_mut() {
+    fn set_channel_busy(&mut self, kiss_port: u8, busy: bool) {
+        let channel = &mut self.channels[usize::from(kiss_port)];
+        channel.busy = busy;
+        for link in channel.links.values_mut() {
             link.data.set_channel_busy(busy);
         }
     }
 
-    /// Select KISS channel 0 through 15 on the modem. Defaults to zero.
+    /// Select KISS channel 0 through 15 for a single-port engine. Defaults to zero.
     pub fn set_kiss_port(&mut self, port: u8) -> Result<()> {
         crate::validate_kiss_port(port)?;
         self.kiss_port = port;
@@ -203,28 +245,48 @@ impl PacketEngine {
     pub fn set_srej(&mut self, enabled: bool) {
         self.srej = enabled;
     }
+
     #[must_use]
     pub fn new() -> (Self, mpsc::Sender<Command>, mpsc::Receiver<Notification>) {
         let (tx, commands) = mpsc::channel(256);
         let (events, rx) = mpsc::channel(256);
         (
-            Self {
-                kiss_port: 0,
-                srej: true,
-                outgoing: crate::r#async::KissWrites::default(),
-                channel_busy: false,
-                commands,
-                events,
-                listeners: HashMap::new(),
-                links: HashMap::new(),
-                capture: None,
-                xid: None,
-                xid_after_connect: false,
-                experiments: std::collections::HashSet::default(),
-            },
+            Self::with_channels(EngineChannels::Single { commands, events }),
             tx,
             rx,
         )
+    }
+
+    /// Drive all 16 KISS channels on one modem. Commands and notifications
+    /// carry a zero-based KISS port. `RemoveOwner` applies across all channels.
+    /// A command with a port outside 0 through 15 stops the engine with an error.
+    #[must_use]
+    pub fn new_multiport() -> (
+        Self,
+        mpsc::Sender<PortCommand>,
+        mpsc::Receiver<PortNotification>,
+    ) {
+        let (tx, commands) = mpsc::channel(256);
+        let (events, rx) = mpsc::channel(256);
+        (
+            Self::with_channels(EngineChannels::Multiple { commands, events }),
+            tx,
+            rx,
+        )
+    }
+
+    fn with_channels(io: EngineChannels) -> Self {
+        Self {
+            kiss_port: 0,
+            srej: true,
+            outgoing: crate::r#async::KissWrites::default(),
+            io,
+            channels: std::array::from_fn(|_| Channel::default()),
+            capture: None,
+            xid: None,
+            xid_after_connect: false,
+            experiments: HashSet::new(),
+        }
     }
 
     /// Enable experiments.
@@ -283,12 +345,14 @@ impl PacketEngine {
     // sends; cancellation loses the remaining local actions/notifications.
     async fn step(
         &mut self,
+        kiss_port: u8,
         route: &Route,
         event: state::Event,
         port: &mut PortType,
     ) -> Result<()> {
         let linux = self.linux_extended_hint();
-        let Some(link) = self.links.get_mut(route) else {
+        let links = &mut self.channels[usize::from(kiss_port)].links;
+        let Some(link) = links.get_mut(route) else {
             return Ok(());
         };
         let (next, events) = state::handle(&*link.state, &mut link.data, &event);
@@ -311,7 +375,7 @@ impl PacketEngine {
                 state::ReturnEvent::Packet(mut p) => {
                     p.digipeater.clone_from(&link.via);
                     let bytes = p.serialize_with_linux_extended_hint(linux);
-                    self.outgoing.write(port, self.kiss_port, &bytes).await?;
+                    self.outgoing.write(port, kiss_port, &bytes).await?;
                     if let Some(capture) = &mut self.capture {
                         capture.write(&bytes)?;
                     }
@@ -332,17 +396,19 @@ impl PacketEngine {
         }
         let owner = link.owner;
         for event in notifications {
-            self.events
-                .send(Notification {
-                    owner,
-                    route: route.clone(),
-                    event,
-                })
-                .await
-                .map_err(|_| crate::Error::QueueFull)?;
+            self.io
+                .send(
+                    kiss_port,
+                    Notification {
+                        owner,
+                        route: route.clone(),
+                        event,
+                    },
+                )
+                .await?;
         }
         if closed {
-            self.links.remove(route);
+            links.remove(route);
         }
         Ok(())
     }
@@ -351,24 +417,30 @@ impl PacketEngine {
     #[allow(clippy::too_many_lines)]
     // Not cancellation-safe: commands can mutate ownership/links before step
     // awaits I/O. Queued writes retain progress, but other actions may be lost.
-    async fn command(&mut self, command: Command, port: &mut PortType) -> Result<()> {
+    async fn command(
+        &mut self,
+        kiss_port: u8,
+        command: Command,
+        port: &mut PortType,
+    ) -> Result<()> {
+        let channel = &mut self.channels[usize::from(kiss_port)];
         match command {
             Command::Listen {
                 owner,
                 local,
                 reply,
             } => {
-                if self.listeners.len() >= 256 && !self.listeners.contains_key(&local) {
+                if channel.listeners.len() >= 256 && !channel.listeners.contains_key(&local) {
                     let _ = reply.send(false);
                     return Ok(());
                 }
-                let entry = self.listeners.entry(local).or_insert(owner);
+                let entry = channel.listeners.entry(local).or_insert(owner);
                 let _ = reply.send(*entry == owner);
             }
             Command::Unlisten { owner, local } => {
-                if self.listeners.get(&local) == Some(&owner) {
-                    self.listeners.remove(&local);
-                    self.links.retain(|route, link| {
+                if channel.listeners.get(&local) == Some(&owner) {
+                    channel.listeners.remove(&local);
+                    channel.links.retain(|route, link| {
                         route.local != local || link.announced || link.owner != owner
                     });
                 }
@@ -379,20 +451,22 @@ impl PacketEngine {
                 via,
                 extended,
             } => {
-                if self.links.contains_key(&route) || self.links.len() >= 1024 {
-                    self.events
-                        .send(Notification {
-                            owner,
-                            route,
-                            event: LinkEvent::Failed,
-                        })
-                        .await
-                        .map_err(|_| crate::Error::QueueFull)?;
+                if channel.links.contains_key(&route) || channel.links.len() >= 1024 {
+                    self.io
+                        .send(
+                            kiss_port,
+                            Notification {
+                                owner,
+                                route,
+                                event: LinkEvent::Failed,
+                            },
+                        )
+                        .await?;
                 } else {
                     let mut link =
                         Link::new(owner, route.local.clone(), via, false, &self.experiments);
                     link.data.set_srej(self.srej);
-                    link.data.set_channel_busy(self.channel_busy);
+                    link.data.set_channel_busy(channel.busy);
                     if let Some(config) = &self.xid {
                         link.data.set_xid_config(config.clone());
                     }
@@ -401,7 +475,7 @@ impl PacketEngine {
                     } else {
                         link.data.set_version_2();
                     }
-                    self.links.insert(route.clone(), link);
+                    channel.links.insert(route.clone(), link);
                     let event = if self.xid_after_connect {
                         state::Event::ConnectThenXid {
                             addr: route.remote.clone(),
@@ -413,7 +487,7 @@ impl PacketEngine {
                             ext: extended,
                         }
                     };
-                    self.step(&route, event, port).await?;
+                    self.step(kiss_port, &route, event, port).await?;
                 }
             }
             Command::Write {
@@ -421,16 +495,17 @@ impl PacketEngine {
                 route,
                 bytes,
             } => {
-                if self
+                if channel
                     .links
                     .get(&route)
                     .is_some_and(|l| l.owner == owner && l.state.is_state_connected())
                 {
-                    let full = self
+                    let full = channel
                         .links
                         .get(&route)
                         .is_some_and(|l| l.data.pending_frames() + bytes.len().div_ceil(256) > 256);
                     self.step(
+                        kiss_port,
                         &route,
                         if full {
                             state::Event::Disconnect
@@ -443,20 +518,27 @@ impl PacketEngine {
                 }
             }
             Command::Disconnect { owner, route } => {
-                if self.links.get(&route).is_some_and(|l| l.owner == owner) {
-                    self.step(&route, state::Event::Disconnect, port).await?;
+                if channel.links.get(&route).is_some_and(|l| l.owner == owner) {
+                    self.step(kiss_port, &route, state::Event::Disconnect, port)
+                        .await?;
                 }
             }
             Command::RemoveOwner(owner) => {
-                self.listeners.retain(|_, o| *o != owner);
-                let routes: Vec<_> = self
-                    .links
-                    .iter()
-                    .filter(|(_, l)| l.owner == owner)
-                    .map(|(r, _)| r.clone())
-                    .collect();
-                for route in routes {
-                    self.step(&route, state::Event::Disconnect, port).await?;
+                for kiss_port in 0..KISS_PORT_COUNT {
+                    let channel = &mut self.channels[usize::from(kiss_port)];
+                    channel
+                        .listeners
+                        .retain(|_, registered| *registered != owner);
+                    let routes: Vec<_> = channel
+                        .links
+                        .iter()
+                        .filter(|(_, link)| link.owner == owner)
+                        .map(|(route, _)| route.clone())
+                        .collect();
+                    for route in routes {
+                        self.step(kiss_port, &route, state::Event::Disconnect, port)
+                            .await?;
+                    }
                 }
             }
             Command::Ui {
@@ -473,7 +555,7 @@ impl PacketEngine {
                     ui.pid = pid;
                 }
                 let bytes = p.serialize_with_linux_extended_hint(self.linux_extended_hint());
-                self.outgoing.write(port, self.kiss_port, &bytes).await?;
+                self.outgoing.write(port, kiss_port, &bytes).await?;
                 if let Some(capture) = &mut self.capture {
                     capture.write(&bytes)?;
                 }
@@ -483,7 +565,7 @@ impl PacketEngine {
                 route,
                 reply,
             } => {
-                let count = self
+                let count = channel
                     .links
                     .iter()
                     .filter(|(r, l)| {
@@ -496,7 +578,7 @@ impl PacketEngine {
                 let _ = reply.send(count);
             }
             Command::Active(reply) => {
-                let _ = reply.send(self.links.values().filter(|l| l.announced).count());
+                let _ = reply.send(channel.links.values().filter(|l| l.announced).count());
             }
         }
         Ok(())
@@ -504,14 +586,15 @@ impl PacketEngine {
 
     // Not cancellation-safe: inserts incoming links before awaiting step,
     // which can commit state and only partially execute the resulting actions.
-    async fn frame(&mut self, bytes: &[u8], port: &mut PortType) -> Result<()> {
+    async fn frame(&mut self, kiss_port: u8, bytes: &[u8], port: &mut PortType) -> Result<()> {
+        let channel = &mut self.channels[usize::from(kiss_port)];
         if bytes.len() < 15 {
             return Ok(());
         }
         let local = Addr::parse(&bytes[..7])?.callsign().clone();
         let remote = Addr::parse(&bytes[7..14])?.callsign().clone();
         let route = Route { local, remote };
-        let ext = self.links.get(&route).map(|l| l.data.ext());
+        let ext = channel.links.get(&route).map(|l| l.data.ext());
         let p = Packet::parse(bytes, ext)?;
         if p.digipeater
             .iter()
@@ -519,11 +602,11 @@ impl PacketEngine {
         {
             return Ok(());
         }
-        if !self.links.contains_key(&route) {
-            let Some(&owner) = self.listeners.get(&route.local) else {
+        if !channel.links.contains_key(&route) {
+            let Some(&owner) = channel.listeners.get(&route.local) else {
                 return Ok(());
             };
-            if self.links.len() >= 1024
+            if channel.links.len() >= 1024
                 || !matches!(
                     p.packet_type(),
                     PacketType::Sabm(_) | PacketType::Sabme(_) | PacketType::Xid(_)
@@ -540,13 +623,13 @@ impl PacketEngine {
                 .collect();
             let mut link = Link::new(owner, route.local.clone(), via, true, &self.experiments);
             link.data.set_srej(self.srej);
-            link.data.set_channel_busy(self.channel_busy);
+            link.data.set_channel_busy(channel.busy);
             if let Some(config) = &self.xid {
                 link.data.set_xid_config(config.clone());
             }
-            self.links.insert(route.clone(), link);
+            channel.links.insert(route.clone(), link);
         }
-        self.step(&route, packet_event(&p), port).await
+        self.step(kiss_port, &route, packet_event(&p), port).await
     }
 
     /// Drive until the modem fails or all command senders are dropped.
@@ -563,24 +646,32 @@ impl PacketEngine {
         let mut input = VecDeque::new();
         let mut buf = [0; 4096];
         loop {
-            self.links.retain(|_, link| {
-                link.expires
-                    .is_none_or(|expiry| expiry > std::time::Instant::now())
-            });
+            let now = std::time::Instant::now();
+            for channel in &mut self.channels {
+                channel
+                    .links
+                    .retain(|_, link| link.expires.is_none_or(|expiry| expiry > now));
+            }
             let delay = self
-                .links
-                .values()
-                .filter_map(|l| l.data.next_timer_remaining())
-                .chain(self.links.values().filter_map(|l| {
-                    l.expires
-                        .map(|expiry| expiry.saturating_duration_since(std::time::Instant::now()))
-                }))
+                .channels
+                .iter()
+                .flat_map(|channel| channel.links.values())
+                .filter_map(|link| {
+                    let expiry = link
+                        .expires
+                        .map(|expiry| expiry.saturating_duration_since(now));
+                    expiry
+                        .into_iter()
+                        .chain(link.data.next_timer_remaining())
+                        .min()
+                })
                 .min()
                 .unwrap_or(std::time::Duration::from_secs(3600));
             tokio::select! {
-                command = self.commands.recv() => {
-                    let Some(command) = command else { return Ok(()); };
-                    self.command(command, &mut port).await?;
+                command = self.io.recv(self.kiss_port) => {
+                    let Some((kiss_port, command)) = command else { return Ok(()); };
+                    crate::validate_kiss_port(kiss_port)?;
+                    self.command(kiss_port, command, &mut port).await?;
                 }
                 n = port.read(&mut buf) => {
                     let n = n?;
@@ -598,14 +689,15 @@ impl PacketEngine {
                             }
                         };
                         let Some((&command, payload)) = bytes.split_first() else { continue; };
-                        if command >> 4 != self.kiss_port { continue; }
+                        let kiss_port = command >> 4;
+                        if matches!(self.io, EngineChannels::Single { .. }) && kiss_port != self.kiss_port { continue; }
                         if let Some(busy) = crate::kiss_channel_busy(command, payload) {
-                            self.set_channel_busy(busy);
-                        } else if command == self.kiss_port << 4 && !payload.is_empty() {
+                            self.set_channel_busy(kiss_port, busy);
+                        } else if command == kiss_port << 4 && !payload.is_empty() {
                             if let Some(capture) = &mut self.capture {
                                 capture.write(payload)?;
                             }
-                            if let Err(error) = self.frame(payload, &mut port).await {
+                            if let Err(error) = self.frame(kiss_port, payload, &mut port).await {
                                 if matches!(error, crate::Error::Io(_) | crate::Error::QueueFull) { return Err(error); }
                                 log::warn!("KISS frame: {error}");
                             }
@@ -614,8 +706,13 @@ impl PacketEngine {
                     if input.len() > 131_072 { input.clear(); }
                 }
                 () = tokio::time::sleep(delay) => {
-                    let timers: Vec<_> = self.links.iter().map(|(r, l)| (r.clone(), l.data.active_timers())).collect();
-                    for (route, events) in timers { for event in events { self.step(&route, event, &mut port).await?; } }
+                    for kiss_port in 0..KISS_PORT_COUNT {
+                        let channel = &self.channels[usize::from(kiss_port)];
+                        let timers: Vec<_> = channel.links.iter().map(|(route, link)| (route.clone(), link.data.active_timers())).collect();
+                        for (route, events) in timers {
+                            for event in events { self.step(kiss_port, &route, event, &mut port).await?; }
+                        }
+                    }
                 }
             }
         }
@@ -662,6 +759,7 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         engine
             .command(
+                0,
                 Command::Listen {
                     owner,
                     local: call("LOCAL"),
@@ -700,10 +798,11 @@ mod tests {
         let (mut port, _peer) = ports().await;
         for (index, remote) in ["REMOTE", "OTHER"].into_iter().enumerate() {
             if index == 1 {
-                engine.set_channel_busy(true);
+                engine.set_channel_busy(0, true);
             }
             engine
                 .command(
+                    0,
                     Command::Connect {
                         owner: OwnerId(1),
                         route: Route {
@@ -719,26 +818,64 @@ mod tests {
                 .unwrap();
             if index == 0 {
                 assert!(
-                    engine
+                    engine.channels[0]
                         .links
                         .values()
                         .all(|link| link.data.next_timer_remaining().is_some())
                 );
             }
         }
-        assert_eq!(engine.links.len(), 2);
+        assert_eq!(engine.channels[0].links.len(), 2);
         assert!(
-            engine
+            engine.channels[0]
                 .links
                 .values()
                 .all(|link| link.data.next_timer_remaining().is_none())
         );
-        engine.set_channel_busy(false);
+        engine.set_channel_busy(0, false);
         assert!(
-            engine
+            engine.channels[0]
                 .links
                 .values()
                 .all(|link| link.data.next_timer_remaining().is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_links_on_separate_ports_keep_independent_state() {
+        let (mut engine, _tx, _rx) = PacketEngine::new_multiport();
+        let (mut modem, _peer) = ports().await;
+        let route = Route {
+            local: call("LOCAL"),
+            remote: call("REMOTE"),
+        };
+        for kiss_port in [0, 12] {
+            engine
+                .command(
+                    kiss_port,
+                    Command::Connect {
+                        owner: OwnerId(1),
+                        route: route.clone(),
+                        via: vec![],
+                        extended: false,
+                    },
+                    &mut modem,
+                )
+                .await
+                .unwrap();
+        }
+        engine.set_channel_busy(0, true);
+        assert!(
+            engine.channels[0].links[&route]
+                .data
+                .next_timer_remaining()
+                .is_none()
+        );
+        assert!(
+            engine.channels[12].links[&route]
+                .data
+                .next_timer_remaining()
+                .is_some()
         );
     }
 
@@ -750,12 +887,13 @@ mod tests {
         assert!(register(&mut engine, &mut port, OwnerId(1)).await);
         assert!(!register(&mut engine, &mut port, OwnerId(2)).await);
         engine
-            .command(Command::RemoveOwner(OwnerId(1)), &mut port)
+            .command(0, Command::RemoveOwner(OwnerId(1)), &mut port)
             .await
             .unwrap();
         assert!(register(&mut engine, &mut port, OwnerId(2)).await);
         engine
             .command(
+                0,
                 Command::Ui {
                     local: call("LOCAL"),
                     remote: call("REMOTE"),
@@ -786,7 +924,7 @@ mod tests {
                 .into_iter()
                 .map(|s| Addr::new(s).unwrap().with_highbit(true))
                 .collect();
-            engine.frame(&p.serialize(), &mut port).await.unwrap();
+            engine.frame(0, &p.serialize(), &mut port).await.unwrap();
             let reply = received(&mut peer).await;
             assert_eq!(
                 reply.digipeater.iter().map(Addr::call).collect::<Vec<_>>(),
@@ -803,6 +941,7 @@ mod tests {
             assert!(matches!(n.event, LinkEvent::Connected { incoming: true }));
             engine
                 .command(
+                    0,
                     Command::Connect {
                         owner: OwnerId(8),
                         route: n.route,
@@ -822,13 +961,14 @@ mod tests {
                 }
             ));
         }
-        assert_eq!(engine.links.len(), 2);
+        assert_eq!(engine.channels[0].links.len(), 2);
         let route = Route {
             local: call("LOCAL"),
             remote: call("REMOTE"),
         };
         engine
             .command(
+                0,
                 Command::Write {
                     owner: OwnerId(7),
                     route: route.clone(),
@@ -843,6 +983,7 @@ mod tests {
             let (reply, count) = oneshot::channel();
             engine
                 .command(
+                    0,
                     Command::Pending {
                         owner,
                         route: Some(route.clone()),
@@ -856,6 +997,7 @@ mod tests {
         }
         engine
             .command(
+                0,
                 Command::Unlisten {
                     owner: OwnerId(7),
                     local: call("LOCAL"),
@@ -864,6 +1006,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(engine.links.len(), 2); // Accepted links survive unregister.
+        assert_eq!(engine.channels[0].links.len(), 2); // Accepted links survive unregister.
     }
 }
