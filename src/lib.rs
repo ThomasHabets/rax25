@@ -618,8 +618,8 @@ pub struct Frmr {
 /// The intended use of the poll flag here is unclear.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Test {
-    poll: PollFinal,
-    payload: Vec<u8>,
+    pub poll: PollFinal,
+    pub payload: Vec<u8>,
 }
 
 /// XID - Exchange Identification (4.3.3.7, page 24)
@@ -812,6 +812,27 @@ impl Packet {
             digipeater: vec![],
             modulus: Modulus::Standard,
             packet_type: PacketType::Xid(Xid { poll, parameters }),
+        }
+    }
+
+    /// Construct a TEST command or response with the supplied information field.
+    #[must_use]
+    pub fn test(
+        src: impl Into<Addr>,
+        dst: impl Into<Addr>,
+        command: CommandResponse,
+        poll: PollFinal,
+        payload: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            src: src.into().with_highbit(command.is_response()),
+            dst: dst.into().with_highbit(command.is_command()),
+            digipeater: vec![],
+            modulus: Modulus::Standard,
+            packet_type: PacketType::Test(Test {
+                poll,
+                payload: payload.into(),
+            }),
         }
     }
 

@@ -326,6 +326,17 @@ cargo run --features async --example xid_probe -- -p serial:///dev/rfcomm0 -s M0
 query, or closed KISS connection produces an error exit; the probe never falls
 back to SABM or SABME.
 
+## Probe with AX.25 TEST
+
+The `test_probe` example sends a TEST command without setting up a link. It
+reports whether the peer echoed the payload or replied with an empty
+information field. It accepts the same serial and TCP KISS endpoints,
+`--timeout`, and `--retries` as `xid_probe`.
+
+```shell
+cargo run --features async --example test_probe -- -p serial:///dev/rfcomm0 -s M0QQQ-1 --payload hello M0QQQ-2
+```
+
 ## Reference documentation
 
 See the [spec/](spec/) folder.

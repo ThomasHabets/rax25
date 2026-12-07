@@ -4,14 +4,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use rax25::{
-    Addr, Callsign, CommandResponse, Packet, PacketType, PollFinal, Xid,
-    r#async::connect_kiss_endpoint, kiss_encapsulate, parse_duration,
+    Callsign, CommandResponse, Packet, PacketType, PollFinal, Xid, r#async::connect_kiss_endpoint,
+    kiss_encapsulate,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-const FEND: u8 = 0xc0;
-const FESC: u8 = 0xdb;
-const MAX_FRAME: usize = 65_536;
+#[path = "support/probe.rs"]
+mod probe_support;
+use probe_support::{exchange, positive_duration, response_packet};
 
 #[derive(Debug, Parser)]
 struct Opt {
@@ -31,12 +31,6 @@ struct Opt {
     dst: String,
 }
 
-fn positive_duration(value: &str) -> Result<Duration> {
-    let duration = parse_duration(value)?;
-    anyhow::ensure!(!duration.is_zero(), "timeout must be nonzero");
-    Ok(duration)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let opt = Opt::parse();
@@ -49,80 +43,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct Decoder {
-    frame: Vec<u8>,
-    active: bool,
-}
-
-impl Decoder {
-    fn push(&mut self, byte: u8) -> Option<Vec<u8>> {
-        if byte == FEND {
-            let previous = self.active.then(|| std::mem::take(&mut self.frame));
-            self.frame.clear();
-            self.active = true; // A delimiter also starts the next frame.
-            let frame = previous?;
-            let mut decoded = Vec::new();
-            let mut bytes = frame.into_iter();
-            while let Some(byte) = bytes.next() {
-                decoded.push(match byte {
-                    FESC => match bytes.next()? {
-                        0xdc => FEND,
-                        0xdd => FESC,
-                        _ => return None,
-                    },
-                    _ => byte,
-                });
-            }
-            return Some(decoded);
-        }
-        if self.active {
-            if self.frame.len() == MAX_FRAME {
-                self.frame.clear();
-                self.active = false; // Discard oversized frames until FEND.
-            } else {
-                self.frame.push(byte);
-            }
-        }
-        None
-    }
-}
-
 fn response(frame: &[u8], local: &Callsign, peer: &Callsign) -> Result<Option<Xid>> {
-    let Some((&command, raw)) = frame.split_first() else {
-        return Ok(None);
-    };
-    if command & 0x0f != 0 || raw.len() < 15 {
-        return Ok(None);
-    }
-    let (Ok(dst), Ok(src)) = (Addr::parse(&raw[..7]), Addr::parse(&raw[7..14])) else {
-        return Ok(None);
-    };
-    if dst.callsign() != local
-        || src.callsign() != peer
-        || raw[6] & 0x81 != 0 // Destination is not final, and C=0 for responses.
-        || raw[13] & 0x80 == 0
-    {
-        return Ok(None);
-    }
-    // Validate the complete address chain before using the library parser.
-    let mut pos = 14;
-    while raw[pos - 1] & 1 == 0 {
-        let Some(address) = raw.get(pos..pos + 7) else {
-            return Ok(None);
-        };
-        if Addr::parse(address).is_err() {
-            return Ok(None);
-        }
-        pos += 7;
-    }
-    let Some(control) = raw.get(pos) else {
-        return Ok(None);
-    };
-    if !matches!(control & !0x10, 0xaf | 0x0f | 0x87) {
-        return Ok(None);
-    }
-    let Ok(packet) = Packet::parse(raw, Some(false)) else {
+    let Some(packet) = response_packet(frame, local, peer, &[0xaf, 0x0f, 0x87]) else {
         return Ok(None);
     };
     match packet.packet_type() {
@@ -140,7 +62,6 @@ async fn probe<T: AsyncRead + AsyncWrite + Unpin>(
     timeout: Duration,
     retries: u32,
 ) -> Result<Xid> {
-    anyhow::ensure!(!timeout.is_zero(), "timeout must be nonzero");
     let query = kiss_encapsulate(
         0,
         &Packet::xid(
@@ -152,35 +73,10 @@ async fn probe<T: AsyncRead + AsyncWrite + Unpin>(
         )
         .serialize_with_linux_extended_hint(false),
     );
-    let mut decoder = Decoder::default();
-    for attempt in 0..=retries {
-        let result = tokio::time::timeout(timeout, async {
-            port.write_all(&query).await.context("writing XID query")?;
-            port.flush().await.context("flushing XID query")?;
-            let mut buffer = [0; 1024];
-            loop {
-                let count = port
-                    .read(&mut buffer)
-                    .await
-                    .context("reading KISS endpoint")?;
-                anyhow::ensure!(count != 0, "KISS endpoint closed (EOF)");
-                for &byte in &buffer[..count] {
-                    if let Some(frame) = decoder.push(byte)
-                        && let Some(xid) = response(&frame, local, peer)?
-                    {
-                        return Ok(xid);
-                    }
-                }
-            }
-        })
-        .await;
-        match result {
-            Ok(result) => return result,
-            Err(_) if attempt < retries => {}
-            Err(_) => bail!("XID timed out after {} attempts", u64::from(retries) + 1),
-        }
-    }
-    unreachable!("the last attempt always returns")
+    exchange(port, &query, "XID", timeout, retries, |frame| {
+        response(frame, local, peer)
+    })
+    .await
 }
 
 fn flags(value: Option<u32>, width: usize, names: &[(u32, &str)]) -> String {
@@ -242,8 +138,11 @@ fn report(peer: &Callsign, xid: &Xid) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use probe_support::{Decoder, FEND, MAX_FRAME};
     use rax25::xid::XidParameters;
-    use tokio::io::{DuplexStream, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+    const FESC: u8 = 0xdb;
 
     fn addresses() -> (Callsign, Callsign) {
         (

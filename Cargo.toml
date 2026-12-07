@@ -54,6 +54,10 @@ name = "xid_probe"
 required-features = ["async"]
 
 [[example]]
+name = "test_probe"
+required-features = ["async"]
+
+[[example]]
 name = "server"
 required-features = ["serial"]
 
