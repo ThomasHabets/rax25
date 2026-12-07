@@ -168,6 +168,16 @@ impl Link {
     }
 }
 
+fn return_path(packet: &Packet) -> Vec<Addr> {
+    packet
+        .digipeater
+        .iter()
+        .rev()
+        .cloned()
+        .map(|address| address.with_highbit(false))
+        .collect()
+}
+
 /// Number of channels representable in a KISS command byte.
 pub const KISS_PORT_COUNT: u8 = 16;
 
@@ -602,6 +612,38 @@ impl PacketEngine {
         {
             return Ok(());
         }
+        if let PacketType::Test(test) = p.packet_type() {
+            if !p.command_response()
+                || p.command_response_src()
+                || !channel.listeners.contains_key(&route.local)
+            {
+                return Ok(());
+            }
+
+            let receive_length = self.xid.as_ref().map_or_else(
+                || crate::XidConfig::default().receive_length,
+                |xid| xid.receive_length,
+            );
+            let payload = if test.payload.len() <= receive_length {
+                test.payload.as_slice()
+            } else {
+                &[]
+            };
+            let mut reply = Packet::test(
+                route.local,
+                route.remote,
+                CommandResponse::Response,
+                test.poll,
+                payload,
+            );
+            reply.digipeater = return_path(&p);
+            let bytes = reply.serialize_with_linux_extended_hint(self.linux_extended_hint());
+            self.outgoing.write(port, kiss_port, &bytes).await?;
+            if let Some(capture) = &mut self.capture {
+                capture.write(&bytes)?;
+            }
+            return Ok(());
+        }
         if !channel.links.contains_key(&route) {
             let Some(&owner) = channel.listeners.get(&route.local) else {
                 return Ok(());
@@ -614,13 +656,7 @@ impl PacketEngine {
             {
                 return Ok(());
             }
-            let via = p
-                .digipeater
-                .iter()
-                .rev()
-                .cloned()
-                .map(|a| a.with_highbit(false))
-                .collect();
+            let via = return_path(&p);
             let mut link = Link::new(owner, route.local.clone(), via, true, &self.experiments);
             link.data.set_srej(self.srej);
             link.data.set_channel_busy(channel.busy);
@@ -792,6 +828,91 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn test_replies_on_the_registered_port_without_creating_a_link() -> Result<()> {
+        let (mut engine, _tx, mut notifications) = PacketEngine::new_multiport();
+        let (mut modem, mut peer) = ports().await;
+        let kiss_port = 12;
+        let (reply, registered) = oneshot::channel();
+        engine
+            .command(
+                kiss_port,
+                Command::Listen {
+                    owner: OwnerId(1),
+                    local: call("LOCAL"),
+                    reply,
+                },
+                &mut modem,
+            )
+            .await?;
+        assert!(registered.await.unwrap());
+        engine.set_xid_config(crate::XidConfig {
+            receive_length: 2,
+            ..crate::XidConfig::default()
+        })?;
+
+        for (poll, payload, echoed) in [
+            (crate::PollFinal::Set, &[0xc0, 0xdb][..], &[0xc0, 0xdb][..]),
+            (crate::PollFinal::Clear, &[1, 2, 3][..], &[][..]),
+        ] {
+            let mut command = Packet::test(
+                call("REMOTE"),
+                call("LOCAL"),
+                CommandResponse::Command,
+                poll,
+                payload,
+            );
+            command.digipeater = vec![Addr::new("HOP1")?, Addr::new("HOP2")?];
+            engine
+                .frame(kiss_port, &command.serialize(), &mut modem)
+                .await?;
+
+            for hop in &mut command.digipeater {
+                *hop = hop.clone().with_highbit(true);
+            }
+            engine.frame(0, &command.serialize(), &mut modem).await?;
+            command.set_command_response(CommandResponse::Response);
+            engine
+                .frame(kiss_port, &command.serialize(), &mut modem)
+                .await?;
+            command.set_command_response(CommandResponse::Command);
+            engine
+                .frame(kiss_port, &command.serialize(), &mut modem)
+                .await?;
+
+            let mut expected = Packet::test(
+                call("LOCAL"),
+                call("REMOTE"),
+                CommandResponse::Response,
+                poll,
+                echoed,
+            );
+            expected.digipeater = vec![Addr::new("HOP2")?, Addr::new("HOP1")?];
+            let expected = crate::kiss_encapsulate(kiss_port, &expected.serialize());
+            let mut wire = vec![0; expected.len()];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                peer.read_exact(&mut wire),
+            )
+            .await??;
+            assert_eq!(wire.as_slice(), expected.as_ref());
+        }
+        assert!(
+            engine
+                .channels
+                .iter()
+                .all(|channel| channel.links.is_empty())
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(
+            matches!(peer.try_read(&mut [0]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn channel_busy_covers_existing_and_new_links() {
         let (mut engine, _tx, _rx) = PacketEngine::new();

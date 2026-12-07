@@ -139,6 +139,15 @@ The AGW binary's `--xid` enables XID negotiation and legacy fallback.
 `--xid-after-connect` defers XID until after link setup for peers such as Dire
 Wolf 1.7; `--extended` selects the requested outgoing mode.
 
+### AX.25 TEST Replies
+
+The shared packet engine answers TEST commands addressed to a callsign
+registered on the incoming KISS channel. It sends the reply on that channel
+without creating or changing a link. The reply echoes information fields up
+to the configured XID receive length (256 bytes by default) and sends an
+empty information field for larger requests. Native connection APIs do not
+currently answer TEST commands.
+
 ### Linux Extended-Sequence Indicator
 
 Rax25 optionally follows Linux's nonstandard use of a reserved source-address
