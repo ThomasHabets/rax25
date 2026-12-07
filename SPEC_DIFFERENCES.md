@@ -215,6 +215,12 @@ masks. The 2017 table additionally permits multiframe SREJ and assigns a
 segmentation bit, although its prose still requires the segmentation bit to be
 zero. See the comments in [src/xid.rs](src/xid.rs) for these discrepancies.
 
+The parser accepts peers that reverse the capability octets. If the first
+Classes of Procedures octet has its low bit clear and the second has it set
+(the mandatory ABM bit), both capability fields are read in reverse order.
+Absent or ambiguous Classes fields retain the normal order. Numeric fields
+and outgoing encoding are unchanged.
+
 Active XID negotiation is opt-in; responding to pre-connection commands does
 not require enabling active negotiation. Negotiation occurs before SABM(E),
 following sections 4.3.3.7 and 6.3.2. Appendix C5 instead describes sending

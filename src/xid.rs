@@ -187,6 +187,14 @@ impl XidParameters {
         let mut result = Self::default();
         let mut seen = [false; 11];
         let mut default_window = false;
+
+        // Apparently LinBPQ has reverse byte order for the two multi byte
+        // fields as compared to Dire Wolf. We detect this case in order to
+        // parse both successfully.
+        //
+        // See <https://github.com/packethacking/ax25spec/issues/213>
+        let mut reversed_capabilities = false;
+        let mut hdlc_octets: Option<[u8; 3]> = None;
         while !bytes.is_empty() {
             let header = take(&mut bytes, 2)?;
             let id = header[0];
@@ -205,20 +213,23 @@ impl XidParameters {
                         let value: [u8; 2] = value.try_into().map_err(|_| {
                             Error::InvalidXid("invalid XID classes-of-procedures length")
                         })?;
-                        u16::from_le_bytes(value)
+                        // ABM is required in the low octet; bit 8 is reserved.
+                        reversed_capabilities = value[0] & 1 == 0 && value[1] & 1 != 0;
+                        if reversed_capabilities {
+                            u16::from_be_bytes(value)
+                        } else {
+                            u16::from_le_bytes(value)
+                        }
                     });
                 }
                 3 => {
-                    result.optional_functions = Some(if value.is_empty() {
-                        defaults.optional_functions.unwrap()
+                    if value.is_empty() {
+                        result.optional_functions = defaults.optional_functions;
                     } else {
-                        if value.len() != 3 {
-                            return Err(Error::InvalidXid("invalid XID optional-functions length"));
-                        }
-                        let mut octets = [0; 4];
-                        octets[..value.len()].copy_from_slice(value);
-                        u32::from_le_bytes(octets)
-                    });
+                        hdlc_octets = Some(value.try_into().map_err(|_| {
+                            Error::InvalidXid("invalid XID optional-functions length")
+                        })?);
+                    }
                 }
                 6 => {
                     result.receive_length_bits = Some(number(value, 4, 2048)?);
@@ -233,6 +244,13 @@ impl XidParameters {
                 10 => result.retries = Some(u8::try_from(number(value, 4, 10)?)?),
                 _ => unreachable!(),
             }
+        }
+        if let Some([first, middle, last]) = hdlc_octets {
+            result.optional_functions = Some(if reversed_capabilities {
+                u32::from_be_bytes([0, first, middle, last])
+            } else {
+                u32::from_le_bytes([first, middle, last, 0])
+            });
         }
         if default_window
             && result.optional_functions.is_some_and(|v| {
@@ -343,6 +361,34 @@ mod tests {
             receive_window: Some(2),
             acknowledgement_timer_ms: Some(4096),
             retries: Some(3),
+        }
+    }
+
+    #[test]
+    fn classes_detect_reversed_capabilities_in_either_parameter_order() {
+        let mut bytes = FIXTURE.to_vec();
+        // Use HDLC end octets with identical high bits: PI=2 alone decides.
+        bytes[12] |= 0x80;
+        let expected = XidParameters::parse(&bytes).unwrap();
+        bytes[6..8].reverse();
+        bytes[10..13].reverse();
+        assert_eq!(XidParameters::parse(&bytes).unwrap(), expected);
+        bytes[4..13].rotate_left(4);
+        assert_eq!(XidParameters::parse(&bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn absent_or_ambiguous_classes_keep_normal_byte_order() {
+        for classes in [None, Some(0), Some(0x0121)] {
+            let parameters = XidParameters {
+                classes,
+                optional_functions: Some(0x82_a802),
+                ..XidParameters::default()
+            };
+            assert_eq!(
+                XidParameters::parse(&parameters.serialize()).unwrap(),
+                parameters
+            );
         }
     }
 
