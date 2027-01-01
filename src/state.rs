@@ -2336,27 +2336,26 @@ impl State for Connected {
             acts.push(Action::State(Box::new(AwaitingConnection::new())));
             return acts;
         }
-        let mut actions = vec![];
-        if false {
-            // 1998 spec.
-            match self.connected_state {
-                ConnectedState::Connected => actions.extend(data.check_iframe_acked(p.nr)),
-                ConnectedState::TimerRecovery => actions.extend(data.update_ack(p.nr)),
-            }
-        } else {
-            // 2017 spec. It's not a hilighted change.
-            actions.extend(data.check_iframe_acked(p.nr));
-        }
+        // 1998 spec, for TimerRecovery, just updated V(a), without calling
+        // iframe acked. 2017 spec updated TimerRecover to call "check i frame
+        // acked" just like Connected. This was not a highlighted change.
+        let mut actions = data.check_iframe_acked(p.nr);
 
-        // TODO: Direwolf found that state machine can get stuck in
-        // TimerRecovery, and we should check for caught up. Disabled for now.
-        if false
-            && let ConnectedState::TimerRecovery = self.connected_state
+        // Check if we're all caught up. If so, transition to Connected.
+        // Timers should already be set appropriately by `check_iframe_acked`.
+        if matches!(self.connected_state, ConnectedState::TimerRecovery)
+            && data
+                .experiments
+                .contains(&Experiment::ExitTimerRecoveryOnIframeAck)
+            && !data.peer_receiver_busy
             && data.va == data.vs
         {
-            data.t1.stop();
-            data.select_t1_value();
-            data.t3.start(data.t3v);
+            if data.t1.running || !data.t3.running {
+                error!(
+                    "Leaving TimerRecovery after I-frame ACK: expected T1 stopped and T3 running, got T1 running={}, T3 running={}",
+                    data.t1.running, data.t3.running
+                );
+            }
             data.rc = 0;
             actions.push(Action::State(Box::new(Connected::new(
                 ConnectedState::Connected,
@@ -2933,6 +2932,189 @@ mod srej_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovering(extended: bool, frames: usize, experiments: &[Experiment]) -> Data {
+        let mut data = Data::new(Callsign::new("LOCAL").unwrap());
+        data.enable_experiments(experiments);
+        if extended {
+            data.set_version_2_2();
+        }
+        let connected = Connected::new(ConnectedState::Connected);
+        if frames == 0 {
+            let _ = connected.t3(&mut data);
+        } else {
+            data.mtu_out = 1;
+            data.obuf.extend(vec![1; frames]);
+            assert_eq!(data.flush().len(), frames);
+            let _ = connected.t1(&mut data);
+        }
+        assert_eq!(data.rc, 1);
+        assert!(data.t1.running);
+        data
+    }
+
+    fn assert_recovery_exit(data: &Data, actions: &[Action], exit: bool) {
+        let mut states = actions.iter().filter_map(|a| match a {
+            Action::State(state) => Some(state.name()),
+            _ => None,
+        });
+        assert_eq!(states.next().as_deref(), exit.then_some("Connected"));
+        assert!(states.next().is_none());
+        if exit {
+            assert_eq!(data.rc, 0);
+            assert!(!data.t1.running);
+            assert!(data.t3.running);
+        }
+    }
+
+    fn recovery_iframe(data: &mut Data, nr: u8, ns: u8) -> Vec<Action> {
+        Connected::new(ConnectedState::TimerRecovery).iframe(
+            data,
+            &Iframe {
+                nr,
+                ns,
+                poll: PollFinal::Set,
+                pid: 0xf0,
+                payload: vec![42],
+            },
+            CommandResponse::Command,
+        )
+    }
+
+    #[test]
+    fn iframe_recovery_complete_ack() {
+        use Experiment::{ExitTimerRecoveryOnIframeAck, ResetRetryOnAckUpdate};
+        for extended in [false, true] {
+            for flags in [
+                &[][..],
+                &[ResetRetryOnAckUpdate],
+                &[ExitTimerRecoveryOnIframeAck],
+                &[ExitTimerRecoveryOnIframeAck, ResetRetryOnAckUpdate],
+            ] {
+                let mut data = recovering(extended, 1, flags);
+                let actions = recovery_iframe(&mut data, 1, 0);
+                assert_recovery_exit(
+                    &data,
+                    &actions,
+                    flags.contains(&ExitTimerRecoveryOnIframeAck),
+                );
+                assert!(!data.t1.running && data.t3.running);
+                assert!(
+                    matches!(&actions[..], [.., Action::Deliver(bytes), Action::SendRr {pf: PollFinal::Set, nr: 1, command: CommandResponse::Response}] if bytes == &[42])
+                );
+                if flags.is_empty() {
+                    assert_eq!(data.rc, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iframe_recovery_still_waiting() {
+        for extended in [false, true] {
+            for (frames, queued, busy) in [(2, false, false), (1, true, false), (1, false, true)] {
+                let mut data = recovering(
+                    extended,
+                    frames,
+                    &[Experiment::ExitTimerRecoveryOnIframeAck],
+                );
+                data.peer_receiver_busy = busy;
+                if queued {
+                    data.obuf.push_back(2);
+                }
+                let actions = recovery_iframe(&mut data, 1, 0);
+                assert_recovery_exit(&data, &actions, false);
+                assert_eq!(data.va, 1);
+                assert_eq!(data.vs, if busy { 1 } else { 2 });
+                assert!(data.t1.running && !data.t3.running);
+            }
+        }
+    }
+
+    #[test]
+    fn iframe_recovery_receive_exceptions() {
+        for extended in [false, true] {
+            let fresh = || recovering(extended, 1, &[Experiment::ExitTimerRecoveryOnIframeAck]);
+            let mut data = fresh();
+            data.own_receiver_busy = true;
+            let actions = recovery_iframe(&mut data, 1, 0);
+            assert_recovery_exit(&data, &actions, true);
+            assert!(matches!(
+                &actions[..],
+                [
+                    Action::State(_),
+                    Action::SendRnr {
+                        pf: PollFinal::Set,
+                        nr: 0,
+                        ..
+                    }
+                ]
+            ));
+
+            let mut data = fresh();
+            let actions = recovery_iframe(&mut data, 1, 1);
+            assert_recovery_exit(&data, &actions, true);
+            assert!(matches!(
+                &actions[..],
+                [Action::State(_), Action::SendRej { nr: 0, .. }]
+            ));
+
+            let mut data = fresh();
+            let config = XidConfig::default();
+            data.negotiated = config.negotiate(&config.offer(extended), extended, 128);
+            data.reject_mode = RejectMode::Srej;
+            let actions = recovery_iframe(&mut data, 1, 1);
+            assert_recovery_exit(&data, &actions, true);
+            assert!(matches!(
+                &actions[..],
+                [Action::State(_), Action::SendSrej(Srej { nr: 0, .. })]
+            ));
+
+            let mut data = fresh();
+            data.vr = 1;
+            data.reject_exception = true;
+            let actions = recovery_iframe(&mut data, 1, 0);
+            assert_recovery_exit(&data, &actions, true);
+            assert!(matches!(
+                &actions[..],
+                [
+                    Action::State(_),
+                    Action::SendRr {
+                        nr: 1,
+                        pf: PollFinal::Set,
+                        ..
+                    }
+                ]
+            ));
+
+            let mut data = fresh();
+            let actions = recovery_iframe(&mut data, 2, 0);
+            assert!(
+                matches!(&actions[..], [Action::DlError(DlError::J), _, Action::State(s)] if s.name() == "AwaitingConnection")
+            );
+        }
+    }
+
+    #[test]
+    fn iframe_recovery_idle_poll_late_final() {
+        for extended in [false, true] {
+            let mut data = recovering(extended, 0, &[Experiment::ExitTimerRecoveryOnIframeAck]);
+            let actions = recovery_iframe(&mut data, 0, 0);
+            assert_recovery_exit(&data, &actions, true);
+            let Action::State(state) = &actions[0] else {
+                panic!()
+            };
+            let late = state.rr(
+                &mut data,
+                &Rr {
+                    nr: 0,
+                    poll: PollFinal::Set,
+                },
+                CommandResponse::Response,
+            );
+            assert!(matches!(&late[..], [Action::DlError(DlError::A)]));
+        }
+    }
 
     #[test]
     fn channel_busy_preserves_timers_and_accept_state() -> Result<()> {

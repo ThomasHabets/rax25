@@ -78,6 +78,11 @@ pub enum Experiment {
     ///
     /// <https://github.com/packethacking/ax25spec/issues/8>
     ResendOnRrCommand,
+    /// Leave `TimerRecovery` when an I frame acknowledges all outstanding
+    /// data and the peer is ready, even if a poll is still unanswered.
+    ///
+    /// <https://github.com/packethacking/ax25spec/issues/227>
+    ExitTimerRecoveryOnIframeAck,
     /// Normally there's no way to tell if a frame is using extended or standard
     /// frame numbers. Linux indicates this by clearing the reserved address bit
     /// of the source address.

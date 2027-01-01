@@ -288,7 +288,7 @@ from making legacy fallback unusable.
 
 ## Optional Experiments
 
-Both experiments below are disabled by default. They are selected through
+The experiments below are disabled by default. They are selected through
 `Experiment` in the library and `--experiments` in the async examples.
 They should not be mistaken for baseline AX.25 behavior.
 
@@ -296,6 +296,13 @@ They should not be mistaken for baseline AX.25 behavior.
 | --- | --- |
 | `ResetRetryOnAckUpdate` (`reset-retry-on-ack-update`) | Resets the retry counter when V(A) advances. A fresh acknowledgement proves progress even if an RR final response was lost; without this, a connection carrying useful data can still reach its retry limit. |
 | `ResendOnRrCommand` (`resend-on-rr-command`) | In TimerRecovery, permits the acknowledgement/retransmission path whenever T1 is running, rather than requiring an RR response with F=1. This can recover when enquiries cross or responses are lost. Despite its name, the condition is broader than just receiving an RR command; the code notes that it still needs a guard against retransmission before a probe has had time to receive an answer. |
+| `ExitTimerRecoveryOnIframeAck` (`exit-timer-recovery-on-iframe-ack`) | After a valid I-frame ACK, return to Connected and clear RC if the peer is ready and V(A) equals V(S) after sending queued data. Keep the timers set by `check_iframe_acked` and continue normal receive processing. |
+
+[Issue #227](https://github.com/packethacking/ax25spec/issues/227) describes
+how a complete ACK can leave T3 running in TimerRecovery. The I-frame
+experiment accepts equality even without new progress, including after an
+idle enquiry. A later RR final response can then be reported as unsolicited
+(`DlError::A`) in Connected.
 
 See `Experiment`, `Data::update_ack`, and `Connected::rr_timer_recovery` in
 [src/state.rs](src/state.rs). These are attempts to address retry/recovery
@@ -336,6 +343,3 @@ full conformance. Required tests use bounded, explicit losses; unrestricted
 random-loss tests are opt-in stress tests because loss can exceed the finite
 retry budget. The data-only random-loss test is also ignored, and a seed
 associated with a lost UA is excluded from the random test cases.
-The source also contains disabled proposals for automatically leaving
-TimerRecovery when all data is acknowledged; those proposals are not current
-behavior.
