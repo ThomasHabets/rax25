@@ -1,9 +1,11 @@
 # rax25
 
-Rust library for AX.25 connected mode.
+Rust library and AGW server for AX.25 connected mode.
 
 * <https://github.com/ThomasHabets/rax25>
 * <https://blog.habets.se/2026/12/The-complete-AX.25-stack.html>
+* <https://docs.rs/rax25>
+* <https://crates.io/crate/rax25>
 
 ## Status
 
