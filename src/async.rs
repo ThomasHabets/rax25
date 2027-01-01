@@ -59,9 +59,12 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio_serial::SerialPortBuilderExt;
 
+#[non_exhaustive]
 pub enum PortType {
     Serial(tokio_serial::SerialStream),
     Tcp(tokio::net::TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(tokio_native_tls::TlsStream<tokio::net::TcpStream>),
 }
 
 #[allow(clippy::doc_markdown)]
@@ -119,6 +122,8 @@ impl tokio::io::AsyncRead for PortType {
         match *self {
             PortType::Serial(ref mut x) => Pin::new(x).poll_read(cx, buf),
             PortType::Tcp(ref mut x) => Pin::new(x).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            PortType::Tls(ref mut x) => Pin::new(x).poll_read(cx, buf),
         }
     }
 }
@@ -132,6 +137,8 @@ impl tokio::io::AsyncWrite for PortType {
         match *self {
             PortType::Serial(ref mut x) => Pin::new(x).poll_write(cx, buf),
             PortType::Tcp(ref mut x) => Pin::new(x).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            PortType::Tls(ref mut x) => Pin::new(x).poll_write(cx, buf),
         }
     }
 
@@ -142,6 +149,8 @@ impl tokio::io::AsyncWrite for PortType {
         match *self {
             PortType::Serial(ref mut x) => Pin::new(x).poll_flush(cx),
             PortType::Tcp(ref mut x) => Pin::new(x).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            PortType::Tls(ref mut x) => Pin::new(x).poll_flush(cx),
         }
     }
 
@@ -152,6 +161,8 @@ impl tokio::io::AsyncWrite for PortType {
         match *self {
             PortType::Serial(ref mut x) => Pin::new(x).poll_shutdown(cx),
             PortType::Tcp(ref mut x) => Pin::new(x).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            PortType::Tls(ref mut x) => Pin::new(x).poll_shutdown(cx),
         }
     }
 }

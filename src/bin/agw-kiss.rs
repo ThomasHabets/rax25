@@ -8,12 +8,16 @@ use clap::{ArgGroup, Parser};
 use log::info;
 use rax25::{
     Callsign,
+    r#async::PortType,
     engine::{
         Command, KISS_PORT_COUNT, LinkEvent, Notification, OwnerId, PacketEngine, PortCommand,
         PortNotification, Route,
     },
 };
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+#[cfg(feature = "tls")]
+use tokio_native_tls::{TlsConnector, native_tls};
 use tokio_serial::SerialPortBuilderExt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -37,7 +41,7 @@ struct Opt {
     #[arg(long, short)]
     dev: Option<std::path::PathBuf>,
 
-    /// KISS modem TCP address, such as localhost:8001.
+    /// KISS modem address (host:port or tls://host:port).
     #[arg(long, short)]
     tcp: Option<String>,
 
@@ -567,6 +571,49 @@ async fn serve(
     }
 }
 
+async fn connect_tcp_modem(endpoint: &str) -> Result<PortType> {
+    let Some(addr) = endpoint.strip_prefix("tls://") else {
+        return Ok(PortType::Tcp(TcpStream::connect(endpoint).await?));
+    };
+    #[cfg(feature = "tls")]
+    {
+        connect_tls_modem(addr).await
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+        bail!("TLS support is disabled for KISS modem at {addr}; enable the tls feature")
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn connect_tls_modem(addr: &str) -> Result<PortType> {
+    let (host, _) = addr
+        .rsplit_once(':')
+        .filter(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+        .context("TLS KISS address must include a host and port")?;
+    let server_name = match host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        Some(ip) => {
+            ip.parse::<std::net::Ipv6Addr>()
+                .context("invalid IPv6 address for TLS KISS modem")?;
+            ip
+        }
+        None if !host.contains([':', '[', ']']) => host,
+        None => bail!("TLS KISS IPv6 addresses must use brackets"),
+    };
+    let connector = TlsConnector::from(native_tls::TlsConnector::new()?);
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connecting to KISS modem at {addr}"))?;
+    let stream = connector
+        .connect(server_name, stream)
+        .await
+        .with_context(|| format!("TLS handshake with KISS modem at {addr}"))?;
+    Ok(PortType::Tls(stream))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let opt = Opt::parse();
@@ -576,7 +623,7 @@ async fn main() -> Result<()> {
         .verbosity(opt.log_level as usize)
         .init()?;
     let port = if let Some(dev) = opt.dev {
-        rax25::r#async::PortType::Serial(
+        PortType::Serial(
             tokio_serial::new(
                 dev.to_str()
                     .ok_or_else(|| anyhow::anyhow!("non-UTF8 device"))?,
@@ -586,9 +633,7 @@ async fn main() -> Result<()> {
             .context(format!("opening {}", dev.display()))?,
         )
     } else {
-        rax25::r#async::PortType::Tcp(
-            tokio::net::TcpStream::connect(opt.tcp.as_deref().unwrap_or_default()).await?,
-        )
+        connect_tcp_modem(opt.tcp.as_deref().unwrap_or_default()).await?
     };
     let listener = tokio::net::TcpListener::bind(&opt.listen).await?;
     let (mut engine, commands, events) = PacketEngine::new_multiport();

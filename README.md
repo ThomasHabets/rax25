@@ -172,13 +172,18 @@ sequence; retransmission timing can still change that sequence.
 
 The `agw-kiss` binary is the default target for `cargo run`. It serves AGW ports
 over one KISS modem. Library users can omit the `agw` feature by disabling
-default features.
+default features and enabling the features they need.
 The included client examples still use rax25 directly, not AGW.
 
 ```shell
 cargo run -- --tcp localhost:8001 --listen 127.0.0.1:8000 --capture agw.pcap
+cargo run -- -t tls://modem.example.org:8001 --listen 127.0.0.1:8000
 cargo run -- --dev /dev/rfcomm0 --baud 9600 --listen 127.0.0.1:8000
 ```
+
+The `tls://` prefix enables TLS to the KISS modem and verifies its certificate
+against the system trust store and the host in the address. The Cargo
+feature `tls` is enabled by default.
 
 It supports multiple application sockets and AX.25 links, exclusive incoming
 callsign registration/unregistration, direct and connect-via establishment,
