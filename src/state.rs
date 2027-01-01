@@ -3482,6 +3482,95 @@ mod tests {
         Ok(())
     }
 
+    struct TestLink {
+        state: Box<dyn State>,
+        data: Data,
+    }
+
+    impl TestLink {
+        #[track_caller]
+        fn step(&mut self, event: &Event, expected_state: &str, expected: &[ReturnEvent]) {
+            let (next, outputs) = handle(&*self.state, &mut self.data, event);
+            if let Some(next) = next {
+                self.state = next;
+            }
+            assert_eq!(outputs, expected, "after {event:?}");
+            assert_eq!(self.state.name(), expected_state);
+        }
+    }
+
+    #[test]
+    fn state_machine_sequence_tracks_packets_errors_and_timers() -> Result<()> {
+        use CommandResponse::{Command, Response};
+        let local = Callsign::new("M0THC-1")?;
+        let remote = Callsign::new("M0THC-2")?;
+        let mut link = TestLink {
+            state: new(),
+            data: Data::new(local.clone()),
+        };
+        link.data.able_to_establish = true;
+        let packet = |direction, packet_type| {
+            ReturnEvent::Packet(Packet {
+                src: Addr::from(local.clone()).with_highbit(direction == Response),
+                dst: Addr::from(remote.clone()).with_highbit(direction == Command),
+                digipeater: vec![],
+                modulus: Modulus::Standard,
+                packet_type,
+            })
+        };
+        let poll = PollFinal::Set;
+        let rr = || PacketType::Rr(Rr { poll, nr: 1 });
+        let request = Iframe {
+            nr: 0,
+            ns: 0,
+            poll,
+            pid: 0xf0,
+            payload: b"request".to_vec(),
+        };
+
+        // SABM
+        link.step(
+            &Event::Sabm(Sabm { poll }, remote.clone()),
+            "Connected",
+            &[packet(Response, PacketType::Ua(Ua { poll }))],
+        );
+
+        // IFRAME
+        link.step(
+            &Event::Iframe(request.clone(), Command),
+            "Connected",
+            &[
+                ReturnEvent::Data(Res::Some(request.payload.clone())),
+                packet(Response, rr()),
+            ],
+        );
+
+        // An I-frame received as a response raises error S.
+        link.step(
+            &Event::Iframe(request, Response),
+            "Connected",
+            &[ReturnEvent::DlError(DlError::S)],
+        );
+        assert!(!link.data.t1.running);
+
+        let reply = Iframe {
+            nr: 1,
+            ns: 0,
+            poll: PollFinal::Clear,
+            pid: 0xf0,
+            payload: b"reply".to_vec(),
+        };
+        link.step(
+            &Event::Data(reply.payload.clone()),
+            "Connected",
+            &[packet(Command, PacketType::Iframe(reply))],
+        );
+        assert!(link.data.t1.running);
+
+        link.step(&Event::T1, "TimerRecovery", &[packet(Command, rr())]);
+        Ok(())
+    }
+
     #[test]
     fn disconnect() -> Result<()> {
         let mut data = Data::new(Callsign::new("M0THC-1")?);
