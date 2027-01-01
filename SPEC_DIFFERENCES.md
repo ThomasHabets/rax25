@@ -322,7 +322,8 @@ to the wire protocol.
   establishment remain incomplete. These gaps are not interoperability policy.
 - **KISS framing and FCS:** The library exchanges AX.25 packets through a
   KISS TNC over serial or TCP. The AGW server can use TLS for the TCP
-  connection to the TNC. The library does not generate or verify an AX.25 FCS
+  connection to the TNC, with optional client certificate authentication.
+  The library does not generate or verify an AX.25 FCS
   in those packet buffers (`USE_FCS` is false); over-the-air framing and FCS
   handling are delegated to the TNC. This does not remove the FCS requirement
   from over-the-air AX.25 frames.

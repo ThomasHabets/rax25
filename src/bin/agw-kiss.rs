@@ -1,5 +1,6 @@
 //! Multiport AGW packet engine using an external KISS modem.
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use agw::r#async::AGWServer;
 use agw::{Baud, Packet, Pid, Port, PortCaps, PortInfo, PortsInfo};
@@ -39,11 +40,19 @@ struct Opt {
     no_srej: bool,
     /// Serial KISS device (mutually exclusive with --tcp).
     #[arg(long, short)]
-    dev: Option<std::path::PathBuf>,
+    dev: Option<PathBuf>,
 
     /// KISS modem address (host:port or tls://host:port).
     #[arg(long, short)]
     tcp: Option<String>,
+
+    /// PEM client certificate chain for a TLS KISS modem, leaf first.
+    #[arg(long, requires_all = ["tcp", "tls_client_key"], conflicts_with = "dev")]
+    tls_client_cert: Option<PathBuf>,
+
+    /// PEM client private key in unencrypted PKCS#8 format.
+    #[arg(long, requires_all = ["tcp", "tls_client_cert"], conflicts_with = "dev")]
+    tls_client_key: Option<PathBuf>,
 
     /// Serial interface baud rate, not the over-the-air radio rate.
     #[arg(long, short, default_value_t = 9600)]
@@ -68,7 +77,7 @@ struct Opt {
 
     /// Capture sent and received AX.25 packets to a new pcap file.
     #[arg(long)]
-    capture: Option<std::path::PathBuf>,
+    capture: Option<PathBuf>,
 
     /// Log level for stderr diagnostics.
     #[arg(short = 'v', long = "log-level", value_enum, default_value = "info")]
@@ -571,13 +580,16 @@ async fn serve(
     }
 }
 
-async fn connect_tcp_modem(endpoint: &str) -> Result<PortType> {
+async fn connect_tcp_modem(endpoint: &str, identity: Option<(&Path, &Path)>) -> Result<PortType> {
     let Some(addr) = endpoint.strip_prefix("tls://") else {
+        if identity.is_some() {
+            bail!("--tls-client-cert and --tls-client-key require a tls:// modem address");
+        }
         return Ok(PortType::Tcp(TcpStream::connect(endpoint).await?));
     };
     #[cfg(feature = "tls")]
     {
-        connect_tls_modem(addr).await
+        connect_tls_modem(addr, identity).await
     }
     #[cfg(not(feature = "tls"))]
     {
@@ -586,7 +598,7 @@ async fn connect_tcp_modem(endpoint: &str) -> Result<PortType> {
 }
 
 #[cfg(feature = "tls")]
-async fn connect_tls_modem(addr: &str) -> Result<PortType> {
+async fn connect_tls_modem(addr: &str, identity: Option<(&Path, &Path)>) -> Result<PortType> {
     let (host, _) = addr
         .rsplit_once(':')
         .filter(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
@@ -603,7 +615,11 @@ async fn connect_tls_modem(addr: &str) -> Result<PortType> {
         None if !host.contains([':', '[', ']']) => host,
         None => bail!("TLS KISS IPv6 addresses must use brackets"),
     };
-    let connector = TlsConnector::from(native_tls::TlsConnector::new()?);
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some((cert, key)) = identity {
+        builder.identity(load_tls_identity(cert, key)?);
+    }
+    let connector = TlsConnector::from(builder.build().context("configuring KISS modem TLS")?);
     let stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connecting to KISS modem at {addr}"))?;
@@ -612,6 +628,24 @@ async fn connect_tls_modem(addr: &str) -> Result<PortType> {
         .await
         .with_context(|| format!("TLS handshake with KISS modem at {addr}"))?;
     Ok(PortType::Tls(stream))
+}
+
+#[cfg(feature = "tls")]
+fn load_tls_identity(cert: &Path, key: &Path) -> Result<native_tls::Identity> {
+    #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+    {
+        let _ = (cert, key);
+        bail!("PEM TLS client identities are unavailable on this platform");
+    }
+    #[cfg(not(all(target_vendor = "apple", not(target_os = "macos"))))]
+    {
+        let cert = std::fs::read(cert)
+            .with_context(|| format!("reading TLS client certificate {}", cert.display()))?;
+        let key = std::fs::read(key)
+            .with_context(|| format!("reading TLS client private key {}", key.display()))?;
+        native_tls::Identity::from_pkcs8(&cert, &key)
+            .context("loading TLS client certificate and private key")
+    }
 }
 
 #[tokio::main]
@@ -633,7 +667,11 @@ async fn main() -> Result<()> {
             .context(format!("opening {}", dev.display()))?,
         )
     } else {
-        connect_tcp_modem(opt.tcp.as_deref().unwrap_or_default()).await?
+        let identity = opt
+            .tls_client_cert
+            .as_deref()
+            .zip(opt.tls_client_key.as_deref());
+        connect_tcp_modem(opt.tcp.as_deref().unwrap_or_default(), identity).await?
     };
     let listener = tokio::net::TcpListener::bind(&opt.listen).await?;
     let (mut engine, commands, events) = PacketEngine::new_multiport();

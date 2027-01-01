@@ -183,7 +183,14 @@ cargo run -- --dev /dev/rfcomm0 --baud 9600 --listen 127.0.0.1:8000
 
 The `tls://` prefix enables TLS to the KISS modem and verifies its certificate
 against the system trust store and the host in the address. The Cargo
-feature `tls` is enabled by default.
+feature `tls` is enabled by default. For mutual TLS, supply both client
+credential files. Put the leaf certificate first in the PEM chain and use an
+unencrypted PKCS#8 PEM private key.
+
+```shell
+cargo run -- -t tls://modem.example.org:8001 --listen 127.0.0.1:8000 \
+  --tls-client-cert client-chain.pem --tls-client-key client-key.pem
+```
 
 It supports multiple application sockets and AX.25 links, exclusive incoming
 callsign registration/unregistration, direct and connect-via establishment,
