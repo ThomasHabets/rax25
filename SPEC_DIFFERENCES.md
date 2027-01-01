@@ -297,11 +297,14 @@ They should not be mistaken for baseline AX.25 behavior.
 | `ResetRetryOnAckUpdate` (`reset-retry-on-ack-update`) | Resets the retry counter when V(A) advances. A fresh acknowledgement proves progress even if an RR final response was lost; without this, a connection carrying useful data can still reach its retry limit. |
 | `ResendOnRrCommand` (`resend-on-rr-command`) | In TimerRecovery, permits the acknowledgement/retransmission path whenever T1 is running, rather than requiring an RR response with F=1. This can recover when enquiries cross or responses are lost. Despite its name, the condition is broader than just receiving an RR command; the code notes that it still needs a guard against retransmission before a probe has had time to receive an answer. |
 | `ExitTimerRecoveryOnIframeAck` (`exit-timer-recovery-on-iframe-ack`) | After a valid I-frame ACK, return to Connected and clear RC if the peer is ready and V(A) equals V(S) after sending queued data. Keep the timers set by `check_iframe_acked` and continue normal receive processing. |
+| `ExitTimerRecoveryOnRrAck` (`exit-timer-recovery-on-rr-ack`) | Apply the same equality check after RR commands and non-final responses. Stop T1, select its next value, start T3, clear RC and return to Connected. Poll commands still receive a final response. If `ResendOnRrCommand` already processed the ACK, its recovery decision stands. |
 
 [Issue #227](https://github.com/packethacking/ax25spec/issues/227) describes
-how a complete ACK can leave T3 running in TimerRecovery. The I-frame
-experiment accepts equality even without new progress, including after an
-idle enquiry. A later RR final response can then be reported as unsolicited
+how a complete I-frame ACK can leave T3 running in TimerRecovery. An
+ordinary RR ACK can also leave the link in recovery until T1 expires.
+The two exit experiments are independent and can be enabled together.
+Both accept equality even without new progress, including after an idle
+enquiry. A later RR final response can then be reported as unsolicited
 (`DlError::A`) in Connected.
 
 See `Experiment`, `Data::update_ack`, and `Connected::rr_timer_recovery` in

@@ -2136,29 +2136,37 @@ impl Connected {
                 // Direwolf seems to set ack pending to 0, meaning false?
                 data.acknowledge_pending = true;
             }
-            if !data.experiments.contains(&Experiment::ResendOnRrCommand) {
-                return act;
-            }
         }
         // 2017 spec bug on page 95: no 'no' path from this if.
         if cr.is_command() && packet.poll.is_set() {
             act.push(data.enquiry_response(PollFinal::Set));
         }
+        // ResendOnRrCommand can take the retransmit path for a poll.
+        // Answer it above, but only process the acknowledgement once.
+        if retransmit_path {
+            return act;
+        }
         if in_range(data.va, packet.nr, data.vs, data.modulus) {
             act.extend(data.update_ack(packet.nr));
-            // TODO: Direwolf found that state machine can get stuck in
-            // TimerRecovery, and we should check for caught up. Disabled for now.
-            /*
-            if data.va == data.vs {
+            if data
+                .experiments
+                .contains(&Experiment::ExitTimerRecoveryOnRrAck)
+                && data.va == data.vs
+            {
                 data.t1.stop();
                 data.select_t1_value();
                 data.t3.start(data.t3v);
+                if data.t1.running || !data.t3.running {
+                    error!(
+                        "Leaving TimerRecovery after RR ACK: expected T1 stopped and T3 running, got T1 running={}, T3 running={}",
+                        data.t1.running, data.t3.running
+                    );
+                }
                 data.rc = 0;
                 act.push(Action::State(Box::new(Connected::new(
                     ConnectedState::Connected,
                 ))));
             }
-            */
         } else {
             act.extend(data.nr_error_recovery());
             act.push(Action::State(Box::new(AwaitingConnection::new())));
@@ -2983,11 +2991,15 @@ mod tests {
 
     #[test]
     fn iframe_recovery_complete_ack() {
-        use Experiment::{ExitTimerRecoveryOnIframeAck, ResetRetryOnAckUpdate};
+        use Experiment::{
+            ExitTimerRecoveryOnIframeAck, ExitTimerRecoveryOnRrAck, ResetRetryOnAckUpdate,
+        };
         for extended in [false, true] {
             for flags in [
                 &[][..],
                 &[ResetRetryOnAckUpdate],
+                &[ExitTimerRecoveryOnRrAck],
+                &[ExitTimerRecoveryOnIframeAck, ExitTimerRecoveryOnRrAck],
                 &[ExitTimerRecoveryOnIframeAck],
                 &[ExitTimerRecoveryOnIframeAck, ResetRetryOnAckUpdate],
             ] {
@@ -3096,23 +3108,128 @@ mod tests {
     }
 
     #[test]
-    fn iframe_recovery_idle_poll_late_final() {
+    fn rr_recovery_complete_ack() {
+        use Experiment::{
+            ExitTimerRecoveryOnIframeAck, ExitTimerRecoveryOnRrAck, ResendOnRrCommand,
+            ResetRetryOnAckUpdate,
+        };
+        let recovery = Connected::new(ConnectedState::TimerRecovery);
         for extended in [false, true] {
-            let mut data = recovering(extended, 0, &[Experiment::ExitTimerRecoveryOnIframeAck]);
-            let actions = recovery_iframe(&mut data, 0, 0);
-            assert_recovery_exit(&data, &actions, true);
-            let Action::State(state) = &actions[0] else {
-                panic!()
+            for flags in [
+                &[][..],
+                &[ExitTimerRecoveryOnIframeAck],
+                &[ExitTimerRecoveryOnRrAck],
+                &[ExitTimerRecoveryOnIframeAck, ExitTimerRecoveryOnRrAck],
+                &[ResendOnRrCommand],
+                &[ExitTimerRecoveryOnRrAck, ResendOnRrCommand],
+                &[ExitTimerRecoveryOnRrAck, ResetRetryOnAckUpdate],
+                &[
+                    ExitTimerRecoveryOnIframeAck,
+                    ExitTimerRecoveryOnRrAck,
+                    ResetRetryOnAckUpdate,
+                    ResendOnRrCommand,
+                ],
+            ] {
+                for cr in [CommandResponse::Command, CommandResponse::Response] {
+                    for poll in [PollFinal::Clear, PollFinal::Set] {
+                        let mut data = recovering(extended, 1, flags);
+                        data.peer_receiver_busy = true;
+                        let actions = recovery.rr(&mut data, &Rr { nr: 1, poll }, cr);
+                        let exit = flags.contains(&ExitTimerRecoveryOnRrAck)
+                            || flags.contains(&ResendOnRrCommand)
+                            || (cr.is_response() && poll.is_set());
+                        assert_recovery_exit(&data, &actions, exit);
+                        assert!(!data.peer_receiver_busy);
+                        assert_eq!(data.va, 1);
+                        if !exit {
+                            assert!(data.t1.running && !data.t3.running);
+                            assert_eq!(data.rc, 1);
+                        }
+                        let reply = cr.is_command() && poll.is_set();
+                        assert_eq!(actions.len(), usize::from(exit) + usize::from(reply));
+                        if reply {
+                            assert!(actions.iter().any(|a| matches!(
+                                a,
+                                Action::SendRr {
+                                    pf: PollFinal::Set,
+                                    command: CommandResponse::Response,
+                                    ..
+                                }
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rr_recovery_outstanding_or_invalid_ack() {
+        let recovery = Connected::new(ConnectedState::TimerRecovery);
+        for extended in [false, true] {
+            let flags = &[Experiment::ExitTimerRecoveryOnRrAck];
+            let ack = |data: &mut Data, nr| {
+                recovery.rr(
+                    data,
+                    &Rr {
+                        nr,
+                        poll: PollFinal::Clear,
+                    },
+                    CommandResponse::Response,
+                )
             };
-            let late = state.rr(
-                &mut data,
-                &Rr {
-                    nr: 0,
-                    poll: PollFinal::Set,
-                },
-                CommandResponse::Response,
+            for frames in [1, 2] {
+                let mut data = recovering(extended, frames, flags);
+                if frames == 1 {
+                    data.obuf.push_back(2);
+                }
+                let actions = ack(&mut data, 1);
+                assert_recovery_exit(&data, &actions, false);
+                assert_eq!((data.va, data.vs), (1, 2));
+                assert!(data.t1.running && !data.t3.running);
+            }
+            let mut data = recovering(extended, 1, flags);
+            let actions = ack(&mut data, 2);
+            assert!(
+                matches!(&actions[..], [Action::DlError(DlError::J), _, Action::State(s)] if s.name() == "AwaitingConnection")
             );
-            assert!(matches!(&late[..], [Action::DlError(DlError::A)]));
+        }
+    }
+
+    #[test]
+    fn recovery_idle_poll_late_final() {
+        for extended in [false, true] {
+            for flag in [
+                Experiment::ExitTimerRecoveryOnIframeAck,
+                Experiment::ExitTimerRecoveryOnRrAck,
+            ] {
+                let mut data = recovering(extended, 0, &[flag]);
+                let actions = if flag == Experiment::ExitTimerRecoveryOnIframeAck {
+                    recovery_iframe(&mut data, 0, 0)
+                } else {
+                    Connected::new(ConnectedState::TimerRecovery).rr(
+                        &mut data,
+                        &Rr {
+                            nr: 0,
+                            poll: PollFinal::Clear,
+                        },
+                        CommandResponse::Response,
+                    )
+                };
+                assert_recovery_exit(&data, &actions, true);
+                let Action::State(state) = &actions[0] else {
+                    panic!()
+                };
+                let late = state.rr(
+                    &mut data,
+                    &Rr {
+                        nr: 0,
+                        poll: PollFinal::Set,
+                    },
+                    CommandResponse::Response,
+                );
+                assert!(matches!(&late[..], [Action::DlError(DlError::A)]));
+            }
         }
     }
 

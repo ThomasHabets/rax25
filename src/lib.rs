@@ -83,6 +83,11 @@ pub enum Experiment {
     ///
     /// <https://github.com/packethacking/ax25spec/issues/227>
     ExitTimerRecoveryOnIframeAck,
+    /// Leave `TimerRecovery` when an RR acknowledges all outstanding
+    /// data, even if it is a command or lacks the final bit.
+    ///
+    /// <https://github.com/packethacking/ax25spec/issues/227>
+    ExitTimerRecoveryOnRrAck,
     /// Normally there's no way to tell if a frame is using extended or standard
     /// frame numbers. Linux indicates this by clearing the reserved address bit
     /// of the source address.
